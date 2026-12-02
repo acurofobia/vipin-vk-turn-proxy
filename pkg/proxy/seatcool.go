@@ -176,6 +176,10 @@ func returnAllocation(relayConn io.Closer, release func() deallocVerdict, gave *
 // does: at once if it gave no allocation back, behind the relay's second if it
 // did.
 func (p *Proxy) releaseLease(slot int, creds *TURNCreds, addr string, gave *gaveBack) {
+	if p.brokerPool != nil {
+		p.brokerPool.release(slot, addr)
+		return
+	}
 	if until, ok := gave.takeHold(); ok {
 		gave.take() // an allocation out of reach outlasts any second
 		p.credPool.holdSeatUntil(slot, creds, addr, until)

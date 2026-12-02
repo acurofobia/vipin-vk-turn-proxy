@@ -157,6 +157,16 @@ type Config struct {
 	// a phone switches networks often. Cookie mode keeps its one slot per relay
 	// whatever this says: the relays are a finite set.
 	CredPoolSize int
+
+	// BrokerLease enables quota-safe TURN broker mode (e.g. MAX TURN relays).
+	// When non-nil, the proxy never calls VK APIs or starts growCredPool, caps
+	// NumConns to len(BrokerLease.Servers), and assigns strictly 1 allocation per IP.
+	BrokerLease *BrokerLease
+
+	// AllowTCPFallback allows UDP-default TURN connections (UseUDP=true) to
+	// fall back automatically to TCP Allocate when UDP is blocked or times out,
+	// caching the choice until NetworkChanged()/OnPathChange().
+	AllowTCPFallback bool
 }
 
 // Stats holds live tunnel statistics.
@@ -335,7 +345,8 @@ type Proxy struct {
 	// cred is stale it refetches; when that refetch hits captcha or a 403
 	// it falls back to round-robin over any other fresh slot, so a single
 	// slot's trouble does not tear down the whole tunnel. See creds.go.
-	credPool *credPool
+	credPool   *credPool
+	brokerPool *brokerPool
 
 	// Watchdog: last time a packet was received (unix seconds).
 	// Used to detect dead tunnels after iOS freeze/thaw.
@@ -559,6 +570,21 @@ type Proxy struct {
 
 // NewProxy creates a new proxy instance.
 func NewProxy(cfg Config) *Proxy {
+	var bp *brokerPool
+	if cfg.BrokerLease != nil {
+		pool, err := newBrokerPool(*cfg.BrokerLease)
+		if err != nil {
+			log.Printf("proxy: WARN invalid BrokerLease: %v", err)
+		} else {
+			bp = pool
+			if cfg.NumConns <= 0 {
+				cfg.NumConns = pool.lease.Streams
+			}
+			if cfg.NumConns > len(pool.lease.Servers) {
+				cfg.NumConns = len(pool.lease.Servers)
+			}
+		}
+	}
 	if cfg.NumConns <= 0 {
 		cfg.NumConns = 1
 	}
@@ -644,6 +670,12 @@ func NewProxy(cfg Config) *Proxy {
 	if p.config.CaptchaSolver == nil {
 		p.config.CaptchaSolver = p.waitForCaptchaAnswer
 	}
+	if bp != nil {
+		p.brokerPool = bp
+		p.initGroupHello(cfg)
+		return p
+	}
+
 	// Build the cred pool with a closure that does the VK API work and
 	// parses the TURN host:port. Pool size = max(2, ceil(NumConns/3)) —
 	// enough insurance slots to keep the tunnel alive through mid-session
@@ -836,7 +868,9 @@ func (p *Proxy) Start() error {
 	// least one cred to bootstrap). Conns 1-N use fallback to whichever
 	// slots are fresh; the grower backfills pool[1..N-1] slowly so the
 	// pool eventually reaches full insurance coverage.
-	p.startWorker(func() { p.growCredPool(p.ctx) })
+	if p.brokerPool == nil {
+		p.startWorker(func() { p.growCredPool(p.ctx) })
+	}
 
 	// Per-conn byte-counter dump goroutine. Runs every 60s and emits a
 	// log block listing each conn's TX/RX delta + cumulative. Purely
@@ -1065,8 +1099,12 @@ func (p *Proxy) startConnections() error {
 	// connection every other waits for (credPool.bootstrap). It ends
 	// where conn 0's attempts end, BEFORE the other connections are started
 	// (they take the check as before), and on every way out of this function.
-	boot := p.credPool.bootstrap()
-	defer boot.end()
+	var bootEnd func()
+	if p.credPool != nil {
+		boot := p.credPool.bootstrap()
+		bootEnd = boot.end
+		defer bootEnd()
+	}
 	err := spawnConn0()
 	for attempt := 1; err != nil && attempt < maxBootstrapAttempts; attempt++ {
 		var captchaErr *CaptchaRequiredError
@@ -1074,36 +1112,12 @@ func (p *Proxy) startConnections() error {
 			break
 		}
 
-		// Adaptive backoff: when NO slots are usable (either all in 486
-		// cooldown OR partly saturated + empty slots that grower can't
-		// fill), fixed-duration retries are guaranteed to keep failing
-		// — the only thing that can plausibly help is a saturation
-		// cooldown expiring (broadcasts on slotAvailableCh) or grower
-		// successfully seeding an empty slot (also broadcasts). Wait
-		// on the channel instead, with a deadline equal to the longest
-		// remaining cooldown (+safety).
-		//
-		// Why "available == 0" not "saturated == total": when 7 of 12
-		// slots are saturated and the other 5 are empty with grower
-		// blocked by PoW captcha cascade, available = 0 but saturated
-		// (7) != total (12). The old strict condition picked the
-		// fixed-backoff path, exhausted 4×10s budget in 40s, and
-		// returned — then the watchdog needed 5+ min to retry.
-		// Empirically observed in vpn.wifi-lte-wifi.2.log 2026-05-15
-		// 17:17:15: bootstrap exhausted at 17:17:45 even though slots
-		// [0,1,3,4,5] would expire at 17:18:54 (a 1m9s wait would have
-		// recovered); instead recovery came at 17:23:15 via second
-		// watchdog tick — wasted 4m20s. Pre-build-90 also hit this in
-		// vpn.wifi-lte-wifi.3.log 2026-05-08 21:21-21:33: 11m13s
-		// outage, ~4 min of which was waiting for the next watchdog
-		// tick after slots 0/2/4 had already cooled down at 21:29:00
-		// but no goroutine was listening for the broadcast.
-		saturated, total, longest := p.credPool.saturationSnapshot()
-		available, _, _ := p.credPool.snapshotSize()
-		// canWaitForCooldown requires longest > 0 — without an active
-		// cooldown there's no guaranteed wake-up source (grower-fill
-		// broadcasts could fire but that's not bounded). Fall back to
-		// the progressive-backoff default in the no-cooldown case.
+		var saturated, total, available int
+		var longest time.Duration
+		if p.credPool != nil {
+			saturated, total, longest = p.credPool.saturationSnapshot()
+			available, _, _ = p.credPool.snapshotSize()
+		}
 		canWaitForCooldown := total > 0 && available == 0 && longest > 0
 
 		if canWaitForCooldown {
@@ -1137,23 +1151,18 @@ func (p *Proxy) startConnections() error {
 			log.Printf("proxy: bootstrap attempt %d/%d succeeded", attempt+1, maxBootstrapAttempts)
 		}
 	}
-	boot.end()
+	if bootEnd != nil {
+		bootEnd()
+	}
 
 	if err != nil {
-		// Diagnostic: when bootstrap exhausts because pool has zero
-		// available slots (either all saturated, or partly saturated +
-		// empty slots that grower can't fill due to PoW captcha cascade),
-		// log a single clear line so post-mortem readers don't have to
-		// correlate N "[conn X] TURN allocate quota error" lines
-		// manually. The watchdog will re-trigger after 5 min — see
-		// vpn.wifi-lte-wifi.1.log 2026-05-08 (all-saturated case) and
-		// vpn.wifi-lte-wifi.2.log 2026-05-15 17:17 (partial-saturated +
-		// PoW-blocked case) for canonical examples.
-		saturated, total, longest := p.credPool.saturationSnapshot()
-		available, _, _ := p.credPool.snapshotSize()
-		if total > 0 && available == 0 {
-			log.Printf("proxy: bootstrap exhausted — %d/%d slots saturated (longest %s remaining), 0 available (waiting for cooldown expiry or grower fill; watchdog will retry)",
-				saturated, total, longest.Round(time.Second))
+		if p.credPool != nil {
+			saturated, total, longest := p.credPool.saturationSnapshot()
+			available, _, _ := p.credPool.snapshotSize()
+			if total > 0 && available == 0 {
+				log.Printf("proxy: bootstrap exhausted — %d/%d slots saturated (longest %s remaining), 0 available (waiting for cooldown expiry or grower fill; watchdog will retry)",
+					saturated, total, longest.Round(time.Second))
+			}
 		}
 
 		// If captcha is required during initial connection, don't fail —
@@ -1293,7 +1302,9 @@ func (p *Proxy) Pause() {
 	}
 	p.sessMu.Unlock()
 	// Invalidate creds so Resume fetches fresh ones
-	p.credPool.invalidate()
+	if p.credPool != nil {
+		p.credPool.invalidate()
+	}
 	log.Printf("proxy: Pause — all connections cancelled")
 }
 
@@ -1324,7 +1335,9 @@ func (p *Proxy) Resume() {
 	p.sessCtx, p.sessCancel = context.WithCancel(p.ctx)
 	p.sessMu.Unlock()
 	// Invalidate creds — after sleep, TURN allocations expired
-	p.credPool.invalidate()
+	if p.credPool != nil {
+		p.credPool.invalidate()
+	}
 	log.Printf("proxy: Resume — cancelled old session, starting fresh connections")
 	p.startWorker(func() { _ = p.startConnections() })
 }
@@ -1901,9 +1914,17 @@ func (p *Proxy) GetStats() Stats {
 	if v := p.lastCaptchaSID.Load(); v != nil {
 		captchaSID = v.(string)
 	}
-	poolFresh, poolWithCreds, poolSize := p.credPool.snapshotSize()
-	distinctRelays := p.credPool.distinctRelays()
-	quotaRefusals, mintPaused := p.credPool.quotaSnapshot()
+	var poolFresh, poolWithCreds, poolSize, distinctRelays int
+	var quotaRefusals int64
+	var mintPaused time.Duration
+	authErr := CookieAuthFatalError()
+	if p.brokerPool != nil {
+		poolFresh, poolWithCreds, poolSize, distinctRelays, authErr = p.brokerPool.statsSummary()
+	} else if p.credPool != nil {
+		poolFresh, poolWithCreds, poolSize = p.credPool.snapshotSize()
+		distinctRelays = p.credPool.distinctRelays()
+		quotaRefusals, mintPaused = p.credPool.quotaSnapshot()
+	}
 	return Stats{
 		TxBytes:                p.txBytes.Load(),
 		RxBytes:                p.rxBytes.Load(),
@@ -1921,7 +1942,7 @@ func (p *Proxy) GetStats() Stats {
 		TunnelUptimeSec:        int64(time.Since(p.startedAt).Seconds()),
 		CaptchaImageURL:        captchaURL,
 		CaptchaSID:             captchaSID,
-		AuthError:              CookieAuthFatalError(),
+		AuthError:              authErr,
 	}
 }
 
@@ -2400,6 +2421,14 @@ func (p *Proxy) directMode() bool {
 // session's own (its serial — pathrestart.go), so that a stale session's late
 // hand-out does not overwrite its successor's row.
 func (p *Proxy) resolveTURNAddr(ctx context.Context, connIdx int, allowCaptchaBlock bool) (string, *TURNCreds, int, uint64, error) {
+	if p.brokerPool != nil {
+		addr, creds, slot, stamp, err := p.brokerPool.acquire(connIdx)
+		if err == nil && connIdx >= 0 {
+			setConnRelayPace(connIdx, 0, false)
+			p.recordHandOut(ctx, connIdx, addr, stamp)
+		}
+		return addr, creds, slot, stamp, err
+	}
 	addr, creds, slot, stamp, err := p.credPool.handOut(connIdx, allowCaptchaBlock)
 	if err == nil && connIdx >= 0 {
 		// The relay's pace, where the override list gives one, is this
@@ -2415,15 +2444,10 @@ func (p *Proxy) resolveTURNAddr(ctx context.Context, connIdx int, allowCaptchaBl
 	return addr, creds, slot, stamp, err
 }
 
-// wakeChannelFor is the channel a retry parks on after err. A park error
-// carries the slot-available channel that was current under the pool's lock
-// when the pool said "not now"; a broadcast since then closed exactly that
-// channel, so the select returns at once instead of waiting for the NEXT
-// broadcast — the lost-wakeup gap between get()'s Unlock and a later
-// slotAvailableChannel() call (Sep 7 §71). Any other error parks on the
-// pool's current channel, as before. The session functions return the
-// pool's error unwrapped (`return err`), so errors.As finds it.
 func (p *Proxy) wakeChannelFor(err error) <-chan struct{} {
+	if p.brokerPool != nil {
+		return p.brokerPool.wakeChannel()
+	}
 	var park *poolParkError
 	if errors.As(err, &park) && park.wake != nil {
 		return park.wake
@@ -2528,6 +2552,16 @@ func (p *Proxy) fetchFreshCreds(allowCaptchaBlock bool, slot int) (string, *TURN
 // began (relayhealth.go decides whether that marks the relay), the error
 // goes back as it is. Any other error passes through untouched.
 func (p *Proxy) relayUnanswered(connIdx, slot int, creds *TURNCreds, turnAddr string, attempt time.Time, err error) error {
+	if p.brokerPool != nil {
+		if isAuthError(err) {
+			p.brokerPool.markFailed(turnAddr, err.Error(), true)
+		} else if isQuotaError(err) {
+			p.brokerPool.markFailed(turnAddr, "quota_486", false)
+		} else if isRelayUnanswered(err) || err != nil {
+			p.brokerPool.markFailed(turnAddr, "unreachable", false)
+		}
+		return err
+	}
 	if isRelayUnanswered(err) {
 		p.credPool.noteRelayFailure(connIdx, slot, creds, turnAddr, attempt, !pathSpoke(err))
 	}
@@ -2538,7 +2572,11 @@ func (p *Proxy) relayUnanswered(connIdx, slot int, creds *TURNCreds, turnAddr st
 // quota mark and the relay health's evidence, and the host the app's next
 // connect names as serverAddress (TURNServerIP).
 func (p *Proxy) relayAllocatedAt(slot int, creds *TURNCreds, turnAddr string, attempt time.Time) {
-	p.credPool.noteAllocatedAt(slot, creds, turnAddr, attempt)
+	if p.brokerPool != nil {
+		p.brokerPool.markAllocated(turnAddr)
+	} else {
+		p.credPool.noteAllocatedAt(slot, creds, turnAddr, attempt)
+	}
 	if host, ok := relayHostToPublish(turnAddr); ok { // an IP or nothing: iOS refuses a name as the tunnel's address (#105)
 		p.turnServerIP.Store(host)
 	}
@@ -3352,12 +3390,22 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 				// Mirror runDTLSSession's error attribution so quota / auth
 				// failures land on the slot that actually carried the cred.
 				if isQuotaError(turnErr) {
-					cooldown := p.credPool.markSaturated(credSlot, creds, turnAddr)
-					log.Printf("proxy: [conn %d] WRAP-A TURN allocate quota error (486) on slot %d (cooldown %s)",
-						connIdx, credSlot, cooldown.Round(time.Second))
+					if p.brokerPool != nil {
+						p.brokerPool.markFailed(turnAddr, "quota_486", false)
+						log.Printf("proxy: [conn %d] WRAP-A TURN allocate quota error (486) on broker relay %s", connIdx, turnAddr)
+					} else {
+						cooldown := p.credPool.markSaturated(credSlot, creds, turnAddr)
+						log.Printf("proxy: [conn %d] WRAP-A TURN allocate quota error (486) on slot %d (cooldown %s)",
+							connIdx, credSlot, cooldown.Round(time.Second))
+					}
 				} else if isAuthError(turnErr) {
-					p.credPool.invalidateEntry(credSlot, creds)
-					log.Printf("proxy: [conn %d] WRAP-A bootstrap auth error on slot %d, invalidated", connIdx, credSlot)
+					if p.brokerPool != nil {
+						p.brokerPool.markFailed(turnAddr, turnErr.Error(), true)
+						log.Printf("proxy: [conn %d] WRAP-A TURN auth error on broker relay %s", connIdx, turnAddr)
+					} else {
+						p.credPool.invalidateEntry(credSlot, creds)
+						log.Printf("proxy: [conn %d] WRAP-A bootstrap auth error on slot %d, invalidated", connIdx, credSlot)
+					}
 				}
 				return fmt.Errorf("WRAP-A DTLS failed: %w (TURN error: %v)", err, turnErr)
 			}
@@ -3625,41 +3673,39 @@ func addrFamilyFor(peer *net.UDPAddr) turn.RequestedAddressFamily {
 	return turn.RequestedAddressFamilyIPv4
 }
 
-// runTURN establishes a TURN relay and forwards packets between conn2 and the relay.
-// Runs until the relay fails or ctx is cancelled. No forced lifetime —
-// the pion/turn client handles allocation refresh automatically.
-// conn2's deadline is reset before returning so it can be reused.
-func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, conn2 net.PacketConn, connIdx int, slotIdx int, generation uint64, gave *gaveBack, ready chan<- struct{}) error {
-	attempt := time.Now() // when this relay attempt began — the relay health's window (relayhealth.go)
-	turnUDPAddr, err := resolvePhysicalUDP(ctx, turnAddr)
-	if err != nil {
-		return fmt.Errorf("resolve TURN: %w", err)
-	}
-
-	// Connect to TURN server
+func (p *Proxy) allocateTURNOnce(
+	ctx context.Context,
+	turnAddr string,
+	turnUDPAddr *net.UDPAddr,
+	creds *TURNCreds,
+	connIdx int,
+	slotIdx int,
+	gave *gaveBack,
+	useUDP bool,
+	timeout time.Duration,
+) (net.PacketConn, io.Closer, *turn.Client, net.PacketConn, error) {
 	var turnConn net.PacketConn
-	if p.config.UseUDP {
+	var rawCloser io.Closer
+	if useUDP {
 		udpConn, err := dialPhysical(ctx, "udp4", turnUDPAddr.String(), 5*time.Second)
 		if err != nil {
-			return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, fmt.Errorf("dial TURN UDP: %w", err))
+			return nil, nil, nil, nil, fmt.Errorf("dial TURN UDP: %w", err)
 		}
-		defer udpConn.Close()
+		rawCloser = udpConn
 		turnConn = &connectedUDPConn{udpConn}
 	} else {
 		tcpCtx, tcpCancel := context.WithTimeout(ctx, 5*time.Second)
 		defer tcpCancel()
 		tcpConn, err := dialPhysical(tcpCtx, "tcp4", turnAddr, 5*time.Second)
 		if err != nil {
-			return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, fmt.Errorf("dial TURN TCP: %w", err))
+			return nil, nil, nil, nil, fmt.Errorf("dial TURN TCP: %w", err)
 		}
-		defer tcpConn.Close()
+		rawCloser = tcpConn
 		p.sockStats.register(connIdx, tcpConn)
 		turnConn = turn.NewSTUNConn(tcpConn)
 	}
 
-	// Determine the relay address family from the peer (see addrFamilyFor).
 	addrFamily := addrFamilyFor(p.peer)
-
 	cfg := &turn.ClientConfig{
 		STUNServerAddr:         turnAddr,
 		TURNServerAddr:         turnAddr,
@@ -3672,22 +3718,124 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 
 	client, err := turn.NewClient(cfg)
 	if err != nil {
-		return fmt.Errorf("TURN client: %w", err)
+		_ = rawCloser.Close()
+		return nil, nil, nil, nil, fmt.Errorf("TURN client: %w", err)
 	}
-	// Whatever asks the relay on this allocation's behalf (outofreach.go) is
-	// joined behind the client's Close, which ends a pending question.
-	defer func() { client.Close(); gave.lifeOf().wait() }()
-
 	if err = client.Listen(); err != nil {
-		return fmt.Errorf("TURN listen: %w", err)
+		client.Close()
+		_ = rawCloser.Close()
+		return nil, nil, nil, nil, fmt.Errorf("TURN listen: %w", err)
+	}
+
+	gave.lifeOf().fresh()
+	if timeout <= 0 {
+		relayConn, err := client.Allocate()
+		if err != nil {
+			client.Close()
+			gave.lifeOf().wait()
+			_ = rawCloser.Close()
+			return nil, nil, nil, nil, fmt.Errorf("TURN allocate: %w", err)
+		}
+		return turnConn, rawCloser, client, relayConn, nil
+	}
+
+	type allocRes struct {
+		conn net.PacketConn
+		err  error
+	}
+	resCh := make(chan allocRes, 1)
+	go func() {
+		c, e := client.Allocate()
+		resCh <- allocRes{conn: c, err: e}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			client.Close()
+			gave.lifeOf().wait()
+			_ = rawCloser.Close()
+			return nil, nil, nil, nil, fmt.Errorf("TURN allocate: %w", res.err)
+		}
+		return turnConn, rawCloser, client, res.conn, nil
+	case <-timer.C:
+		client.Close()
+		_ = rawCloser.Close()
+		res := <-resCh
+		if res.conn != nil {
+			_ = res.conn.Close()
+		}
+		gave.lifeOf().wait()
+		return nil, nil, nil, nil, fmt.Errorf("TURN allocate timeout after %s", timeout)
+	case <-ctx.Done():
+		client.Close()
+		_ = rawCloser.Close()
+		res := <-resCh
+		if res.conn != nil {
+			_ = res.conn.Close()
+		}
+		gave.lifeOf().wait()
+		return nil, nil, nil, nil, ctx.Err()
+	}
+}
+
+// runTURN establishes a TURN relay and forwards packets between conn2 and the relay.
+// Runs until the relay fails or ctx is cancelled. No forced lifetime —
+// the pion/turn client handles allocation refresh automatically.
+// conn2's deadline is reset before returning so it can be reused.
+func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, conn2 net.PacketConn, connIdx int, slotIdx int, generation uint64, gave *gaveBack, ready chan<- struct{}) error {
+	attempt := time.Now() // when this relay attempt began — the relay health's window (relayhealth.go)
+	turnUDPAddr, err := resolvePhysicalUDP(ctx, turnAddr)
+	if err != nil {
+		return fmt.Errorf("resolve TURN: %w", err)
 	}
 
 	allocStart := time.Now()
-	gave.lifeOf().fresh()
-	relayConn, err := client.Allocate()
-	if err != nil {
-		return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, fmt.Errorf("TURN allocate: %w", err))
+	tryUDP := p.config.UseUDP && !(p.brokerPool != nil && p.brokerPool.UseTCPFallback())
+	var (
+		turnConn  net.PacketConn
+		rawCloser io.Closer
+		client    *turn.Client
+		relayConn net.PacketConn
+		usedUDP   bool
+	)
+	if tryUDP {
+		var budget time.Duration
+		if p.config.AllowTCPFallback {
+			budget = udpAllocateTimeout
+		}
+		turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
+			ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, true, budget,
+		)
+		if err == nil {
+			usedUDP = true
+		} else if p.config.AllowTCPFallback && ctx.Err() == nil && !isQuotaError(err) && !isAuthError(err) {
+			log.Printf("proxy: [conn %d] UDP TURN allocate failed (%v), falling back to TCP for %s", connIdx, err, turnAddr)
+			allocStart = time.Now()
+			turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
+				ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, 0,
+			)
+			if err == nil {
+				usedUDP = false
+				if p.brokerPool != nil {
+					p.brokerPool.MarkUDPBlocked()
+				}
+			}
+		}
+	} else {
+		turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
+			ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, 0,
+		)
+		usedUDP = false
 	}
+	if err != nil {
+		return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, err)
+	}
+	defer rawCloser.Close()
+	// Whatever asks the relay on this allocation's behalf (outofreach.go) is
+	// joined behind the client's Close, which ends a pending question.
+	defer func() { client.Close(); gave.lifeOf().wait() }()
 	gave.lifeOf().askMappingAtAllocate(client)
 	// The relay accepted this identity: mark it NOW, before anything
 	// downstream — the permission, a handshake, the session above — can be
@@ -3712,7 +3860,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 	// the relay conn's own Close; and the moment is NOTED for the pool, which
 	// keeps counting the seat for the relay's second.
 	var release func() deallocVerdict
-	if p.config.UseUDP {
+	if usedUDP {
 		release = func() deallocVerdict { return p.releaseAllocation(client, creds, connIdx) }
 	}
 	defer func() { _ = returnAllocation(relayConn, release, gave) }()
@@ -4398,7 +4546,10 @@ func (p *Proxy) logMemStatsLoop(ctx context.Context) {
 	var prevForced bool
 
 	dump := func(label string) {
-		peerTimeouts, peerMarks := p.credPool.peerHandshakeStats()
+		var peerTimeouts, peerMarks uint64
+		if p.credPool != nil {
+			peerTimeouts, peerMarks = p.credPool.peerHandshakeStats()
+		}
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		rssStr := "n/a"
@@ -4654,6 +4805,10 @@ func pathSnapshotOSDefault() string {
 // as pre-emptively saturated. See credPool.MarkInUseSlotsForPathChange
 // for the full rationale.
 func (p *Proxy) OnPathChange() {
+	if p.brokerPool != nil {
+		p.brokerPool.ResetNetworkState()
+		return
+	}
 	// The VK client's pooled connections may be bound to the interface this
 	// event took away — replace the client before anything mints.
 	RotateVKSessionClient()
@@ -4963,8 +5118,12 @@ func (l *turnLogger) maybeFlagAuthError(msg string) {
 		!strings.Contains(msg, "error 403:") {
 		return
 	}
-	if l.proxy != nil && l.proxy.credPool != nil {
-		l.proxy.credPool.recordAuthError(l.slot)
+	if l.proxy != nil {
+		if l.proxy.brokerPool != nil {
+			l.proxy.brokerPool.markFailed("", sanitizeLog(msg), true)
+		} else if l.proxy.credPool != nil {
+			l.proxy.credPool.recordAuthError(l.slot)
+		}
 	}
 	log.Printf("proxy: PION AUTH ERROR DETECTED on slot %d in %s: %s", l.slot, l.scope, sanitizeLog(msg))
 }

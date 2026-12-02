@@ -143,7 +143,11 @@ func isFromPeer(from net.Addr, peer *net.UDPAddr) bool {
 // error passes through untouched.
 func (p *Proxy) relayRefusedPeer(connIdx int, turnAddr string, attempt time.Time, err error) error {
 	if isPeerRefused(err) {
-		p.credPool.notePeerRefused(connIdx, turnAddr, attempt)
+		if p.brokerPool != nil {
+			p.brokerPool.markFailed(turnAddr, "peer_refused", false)
+		} else {
+			p.credPool.notePeerRefused(connIdx, turnAddr, attempt)
+		}
 	}
 	return err
 }

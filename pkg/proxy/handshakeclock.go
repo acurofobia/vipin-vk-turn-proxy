@@ -110,6 +110,9 @@ func (p *Proxy) notePeerHandshake(ctx context.Context, connIdx int, generation u
 	}
 	received := observation.received
 	observation.received = nil
+	if p.credPool == nil {
+		return
+	}
 	p.credPool.notePeerHandshakeResult(ctx, connIdx, generation, relay, observation, err, received)
 }
 
