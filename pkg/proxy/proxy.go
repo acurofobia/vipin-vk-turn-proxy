@@ -165,8 +165,13 @@ type Config struct {
 
 	// AllowTCPFallback allows UDP-default TURN connections (UseUDP=true) to
 	// fall back automatically to TCP Allocate when UDP is blocked or times out,
-	// caching the choice until NetworkChanged()/OnPathChange().
+	// caching the choice until TTL expiry or NetworkChanged()/OnPathChange().
 	AllowTCPFallback bool
+
+	// AllowUDPFallback allows TCP-default TURN connections (UseUDP=false) to
+	// fall back automatically to UDP Allocate when TCP is blocked or times out,
+	// caching the choice until TTL expiry or NetworkChanged()/OnPathChange().
+	AllowUDPFallback bool
 }
 
 // Stats holds live tunnel statistics.
@@ -3905,6 +3910,9 @@ func (p *Proxy) allocateTURNOnce(
 	}
 
 	addrFamily := addrFamilyFor(p.peer)
+	if p.brokerPool != nil && p.brokerPool.omitRequestedAddressFamily() {
+		addrFamily = 0
+	}
 	cfg := &turn.ClientConfig{
 		STUNServerAddr:         turnAddr,
 		TURNServerAddr:         turnAddr,
@@ -3979,6 +3987,15 @@ func (p *Proxy) allocateTURNOnce(
 	}
 }
 
+var (
+	stunBindingKeepaliveInterval = 25 * time.Second
+	stunBindingInitialProbeDelay = 1 * time.Second
+	stunBindingProbeTimeout      = 3 * time.Second
+	stunBindingWakeThrottle      = 15 * time.Second
+	stunBindingWakeRetryDelay    = 500 * time.Millisecond
+	stunBindingWakeJitterMax     = 200 * time.Millisecond
+)
+
 // runTURN establishes a TURN relay and forwards packets between conn2 and the relay.
 // Runs until the relay fails or ctx is cancelled. No forced lifetime —
 // the pion/turn client handles allocation refresh automatically.
@@ -3991,7 +4008,6 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 	}
 
 	allocStart := time.Now()
-	tryUDP := p.config.UseUDP && !(p.brokerPool != nil && p.brokerPool.UseTCPFallback())
 	tcpBudget := time.Duration(0)
 	if p.brokerPool != nil {
 		tcpBudget = tcpAllocateTimeout
@@ -4003,37 +4019,70 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 		relayConn net.PacketConn
 		usedUDP   bool
 	)
-	if tryUDP {
-		var budget time.Duration
-		if p.config.AllowTCPFallback {
-			budget = udpAllocateTimeout
-		}
-		turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
-			ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, true, budget,
-		)
-		if err == nil {
-			usedUDP = true
-			if p.brokerPool != nil {
-				p.brokerPool.ClearUDPBlocked()
+	if p.config.UseUDP {
+		tryUDP := !(p.brokerPool != nil && p.brokerPool.UseTCPFallback())
+		if tryUDP {
+			var budget time.Duration
+			if p.config.AllowTCPFallback {
+				budget = udpAllocateTimeout
 			}
-		} else if p.config.AllowTCPFallback && ctx.Err() == nil && !isQuotaError(err) && !isAuthError(err) {
-			log.Printf("proxy: [conn %d] UDP TURN allocate failed (%v), falling back to TCP for %s", connIdx, err, turnAddr)
-			allocStart = time.Now()
+			turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
+				ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, true, budget,
+			)
+			if err == nil {
+				usedUDP = true
+				if p.brokerPool != nil {
+					p.brokerPool.ClearUDPBlocked()
+				}
+			} else if p.config.AllowTCPFallback && ctx.Err() == nil && !isQuotaError(err) && !isAuthError(err) {
+				log.Printf("proxy: [conn %d] UDP TURN allocate failed (%v), falling back to TCP for %s", connIdx, err, turnAddr)
+				allocStart = time.Now()
+				turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
+					ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, tcpBudget,
+				)
+				if err == nil {
+					usedUDP = false
+					if p.brokerPool != nil {
+						p.brokerPool.MarkUDPBlocked()
+					}
+				}
+			}
+		} else {
+			turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
+				ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, tcpBudget,
+			)
+			usedUDP = false
+		}
+	} else {
+		tryTCP := !(p.brokerPool != nil && p.brokerPool.UseUDPFallback())
+		if tryTCP {
 			turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
 				ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, tcpBudget,
 			)
 			if err == nil {
 				usedUDP = false
 				if p.brokerPool != nil {
-					p.brokerPool.MarkUDPBlocked()
+					p.brokerPool.ClearTCPBlocked()
+				}
+			} else if p.config.AllowUDPFallback && ctx.Err() == nil && !isQuotaError(err) && !isAuthError(err) {
+				log.Printf("proxy: [conn %d] TCP TURN allocate failed (%v), falling back to UDP for %s", connIdx, err, turnAddr)
+				allocStart = time.Now()
+				turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
+					ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, true, udpAllocateTimeout,
+				)
+				if err == nil {
+					usedUDP = true
+					if p.brokerPool != nil {
+						p.brokerPool.MarkTCPBlocked()
+					}
 				}
 			}
+		} else {
+			turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
+				ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, true, udpAllocateTimeout,
+			)
+			usedUDP = true
 		}
-	} else {
-		turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
-			ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, tcpBudget,
-		)
-		usedUDP = false
 	}
 	if err != nil {
 		return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, err)
@@ -4066,10 +4115,16 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 	// the relay conn's own Close; and the moment is NOTED for the pool, which
 	// keeps counting the seat for the relay's second.
 	var release func() deallocVerdict
-	if usedUDP {
+	sendRefreshZero := p.brokerPool == nil || p.brokerPool.sendRefreshZeroOnClose()
+	if usedUDP && sendRefreshZero {
 		release = func() deallocVerdict { return p.releaseAllocation(client, creds, connIdx) }
 	}
-	defer func() { _ = returnAllocation(relayConn, release, gave) }()
+	defer func() {
+		if !sendRefreshZero {
+			_ = rawCloser.Close()
+		}
+		_ = returnAllocation(relayConn, release, gave)
+	}()
 	// Registered AFTER it, so LIFO runs it FIRST: what returnAllocation writes
 	// goes out under relayCloseWriteBudget on the control socket, instead of
 	// holding this goroutine (and the socket below it) for ever on a TCP relay
@@ -4097,37 +4152,6 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 		p.connLocalIPs[connIdx].Store(localHost)
 		defer p.connLocalIPs[connIdx].Store("")
 	}
-
-	// NAT keepalive — send a STUN Binding request every 25 seconds on the
-	// underlying TURN socket. This prevents WiFi router NAT mapping expiry
-	// during iOS sleep.
-	//
-	// When the phone is awake, WireGuard keepalives (every 25s) flow through
-	// the TURN socket and refresh the NAT mapping as a side effect. But when
-	// iOS sleeps, WG keepalives stop (TUN device is frozen), and the TURN
-	// socket goes silent. Home routers typically expire UDP NAT mappings
-	// after 30-120 seconds of inactivity (e.g. pf udp.multiple = 60s).
-	// After expiry, the router assigns a new external port for the next
-	// outgoing packet, causing a 5-tuple mismatch on the TURN server which
-	// rejects further requests with 400 Bad Request.
-	//
-	// STUN Binding request is ~28 bytes, VK responds with a Binding response.
-	// The round-trip refreshes the NAT mapping. During iOS freeze the Go
-	// ticker doesn't fire, but on each brief thaw (iOS thaws the process
-	// every 10-15 seconds during sleep) the ticker catches up and fires
-	// immediately, keeping the mapping alive.
-	go func() {
-		ticker := time.NewTicker(25 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				_, _ = client.SendBindingRequest()
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
 
 	// Bidirectional forwarding: conn2 ↔ relayConn
 	var wg sync.WaitGroup
@@ -4183,6 +4207,132 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 		}
 		close(ready)
 	}
+
+	// NAT keepalive + per-conn TURN leg liveness check.
+	// Sends a STUN Binding request every stunBindingKeepaliveInterval (25s) on
+	// the underlying TURN socket. Once this relay has proven it answers STUN
+	// Binding, two consecutive binding failures (or a failed wake probe + quick
+	// retry) cancel only this TURN leg so dead allocations recover individually
+	// without waiting for a global tunnel stall — essential for WRAP-A which
+	// has no server-side probe-echo.
+	keepaliveDone := make(chan struct{})
+	go func() {
+		defer close(keepaliveDone)
+		ticker := time.NewTicker(stunBindingKeepaliveInterval)
+		defer ticker.Stop()
+
+		var initialTimer *time.Timer
+		var initialCh <-chan time.Time
+		if p.brokerPool != nil && stunBindingInitialProbeDelay > 0 {
+			initialTimer = time.NewTimer(stunBindingInitialProbeDelay)
+			defer initialTimer.Stop()
+			initialCh = initialTimer.C
+		}
+
+		bindingSupported := false
+		consecutiveFail := 0
+		seenWake := p.wakeEpoch.Load()
+		var lastWakeProbe time.Time
+		watchWake := p.brokerPool != nil || p.config.UseWrapA
+
+		doBinding := func() error {
+			if life := gave.lifeOf(); life != nil {
+				_, berr := life.reflexiveNow(client, stunBindingProbeTimeout)
+				return berr
+			}
+			_, berr := client.SendBindingRequest()
+			return berr
+		}
+
+		probeOnce := func(isWake bool) bool {
+			berr := doBinding()
+			if turnCtx.Err() != nil {
+				return false
+			}
+			if berr == nil {
+				bindingSupported = true
+				consecutiveFail = 0
+				return true
+			}
+			if !bindingSupported {
+				return true
+			}
+			if isWake {
+				if stunBindingWakeRetryDelay > 0 {
+					retryTimer := time.NewTimer(stunBindingWakeRetryDelay)
+					select {
+					case <-retryTimer.C:
+					case <-turnCtx.Done():
+						retryTimer.Stop()
+						return false
+					}
+				}
+				berr = doBinding()
+				if turnCtx.Err() != nil {
+					return false
+				}
+				if berr == nil {
+					consecutiveFail = 0
+					return true
+				}
+				log.Printf("proxy: [conn %d] TURN wake STUN binding failed (%v), restarting leg", connIdx, berr)
+				turnCancel()
+				return false
+			}
+			consecutiveFail++
+			if consecutiveFail >= 2 {
+				log.Printf("proxy: [conn %d] TURN STUN binding failed %d times (%v), restarting leg", connIdx, consecutiveFail, berr)
+				turnCancel()
+				return false
+			}
+			return true
+		}
+
+		for {
+			var wakeCh <-chan struct{}
+			if watchWake {
+				wakeCh = p.wakeChannel()
+				if p.wakeEpoch.Load() != seenWake {
+					wakeCh = closedWakeCh
+				}
+			}
+			select {
+			case <-initialCh:
+				initialCh = nil
+				if !probeOnce(false) {
+					return
+				}
+			case <-ticker.C:
+				if !probeOnce(false) {
+					return
+				}
+			case <-wakeCh:
+				seenWake = p.wakeEpoch.Load()
+				if !bindingSupported {
+					continue
+				}
+				if !lastWakeProbe.IsZero() && time.Since(lastWakeProbe) < stunBindingWakeThrottle {
+					continue
+				}
+				if stunBindingWakeJitterMax > 0 {
+					jitter := time.Duration(mathrand.Int63n(int64(stunBindingWakeJitterMax)))
+					jTimer := time.NewTimer(jitter)
+					select {
+					case <-jTimer.C:
+					case <-turnCtx.Done():
+						jTimer.Stop()
+						return
+					}
+				}
+				lastWakeProbe = time.Now()
+				if !probeOnce(true) {
+					return
+				}
+			case <-turnCtx.Done():
+				return
+			}
+		}
+	}()
 
 	var peerAddr atomic.Value
 
@@ -4384,6 +4534,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 	// waited for, before anything below touches a deadline.
 	turnCancel()
 	quiesce()
+	<-keepaliveDone
 	// Reset conn2 deadline so it can be reused by the next TURN session.
 	relayConn.SetDeadline(time.Time{})
 	conn2.SetDeadline(time.Time{})

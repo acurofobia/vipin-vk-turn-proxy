@@ -177,7 +177,7 @@ func returnAllocation(relayConn io.Closer, release func() deallocVerdict, gave *
 // did.
 func (p *Proxy) releaseLease(slot int, creds *TURNCreds, addr string, gave *gaveBack) {
 	if p.brokerPool != nil {
-		p.brokerPool.release(slot, addr)
+		p.brokerPool.releaseWithGave(slot, addr, gave)
 		return
 	}
 	if until, ok := gave.takeHold(); ok {

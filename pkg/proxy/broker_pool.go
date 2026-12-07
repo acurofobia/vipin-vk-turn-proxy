@@ -17,19 +17,28 @@ const (
 	brokerMaxStreams          = 8
 )
 
+// brokerRelayCooldown is the short "relay's second" cooldown after a clean
+// deallocate/close on a broker relay IP, preventing a rapid reconnect from
+// outrunning server-side allocation release and hitting a spurious 486.
+var brokerRelayCooldown = 1200 * time.Millisecond
+
 // udpAllocateTimeout bounds the UDP TURN Allocate attempt when AllowTCPFallback
-// is enabled, so UDP-blocked networks switch smoothly to TCP without tripping
-// on brief mobile jitter. Var for tests.
+// or AllowUDPFallback is enabled, so UDP-blocked networks switch smoothly to TCP
+// without tripping on brief mobile jitter. Var for tests.
 var udpAllocateTimeout = 3500 * time.Millisecond
 
 // tcpAllocateTimeout bounds TCP TURN Allocate attempts in broker mode so a
 // stalled TCP socket cannot hang a worker until pion's full transaction timeout.
-var tcpAllocateTimeout = 8 * time.Second
+var tcpAllocateTimeout = 5 * time.Second
 
 // brokerUDPBlockedTTL caps how long the broker pool stays in TCP-only fallback
-// after a UDP allocate failure, so a transient mobile spike cannot trap the
-// entire session on TCP (which mobile carriers frequently RST). Var for tests.
-var brokerUDPBlockedTTL = 2 * time.Minute
+// after a UDP allocate failure (when UseUDP=true). Var for tests.
+var brokerUDPBlockedTTL = 5 * time.Minute
+
+// brokerTCPBlockedTTL caps how long the broker pool stays in UDP-only fallback
+// after a TCP allocate failure (when UseUDP=false, AllowUDPFallback=true), so a
+// transient TCP hiccup cannot permanently trap the session on UDP. Var for tests.
+var brokerTCPBlockedTTL = 5 * time.Minute
 
 // BrokerLease describes a quota-safe TURN lease issued by the subscription backend.
 // Each stream uses a distinct TURN server IP so per-(TURN_IP, username) quota is respected.
@@ -57,6 +66,7 @@ type BrokerHealthSnapshot struct {
 	AuthError        string   `json:"auth_error,omitempty"`
 	NeedsRotation    bool     `json:"needs_rotation"`
 	UsingTCPFallback bool     `json:"using_tcp_fallback"`
+	UsingUDPFallback bool     `json:"using_udp_fallback"`
 }
 
 func validateBrokerLease(in BrokerLease) (BrokerLease, error) {
@@ -127,6 +137,7 @@ type brokerPool struct {
 	inUse         map[string]int // turnAddr -> connIdx
 	connAssigned  map[int]string // connIdx -> turnAddr
 	failed        map[string]brokerServerFailure
+	cooldownUntil map[string]time.Time // seatcool / out-of-reach hold per relay IP
 	authFailed    bool
 	authError     string
 	needsRotation bool
@@ -134,7 +145,8 @@ type brokerPool struct {
 	wakeCh        chan struct{}
 	now           func() time.Time
 
-	udpBlockedUntil atomic.Int64 // UnixNano deadline until which UDP is skipped; 0 = try UDP
+	udpBlockedUntil atomic.Int64 // UnixNano deadline until which UDP is skipped (UseUDP=true); 0 = try UDP
+	tcpBlockedUntil atomic.Int64 // UnixNano deadline until which TCP is skipped (UseUDP=false); 0 = try TCP
 }
 
 func newBrokerPool(lease BrokerLease) (*brokerPool, error) {
@@ -143,12 +155,13 @@ func newBrokerPool(lease BrokerLease) (*brokerPool, error) {
 		return nil, err
 	}
 	return &brokerPool{
-		lease:        clean,
-		inUse:        make(map[string]int, len(clean.Servers)+len(clean.BackupServers)),
-		connAssigned: make(map[int]string, clean.Streams),
-		failed:       make(map[string]brokerServerFailure),
-		wakeCh:       make(chan struct{}),
-		now:          time.Now,
+		lease:         clean,
+		inUse:         make(map[string]int, len(clean.Servers)+len(clean.BackupServers)),
+		connAssigned:  make(map[int]string, clean.Streams),
+		failed:        make(map[string]brokerServerFailure),
+		cooldownUntil: make(map[string]time.Time),
+		wakeCh:        make(chan struct{}),
+		now:           time.Now,
 	}, nil
 }
 
@@ -212,17 +225,30 @@ func (bp *brokerPool) acquire(connIdx int) (string, *TURNCreds, int, uint64, err
 		if _, busy := bp.inUse[addr]; busy {
 			continue
 		}
-		fail, isFailed := bp.failed[addr]
-		if !isFailed || !now.Before(fail.until) {
-			if isFailed {
+		var blockedUntil time.Time
+		if fail, isFailed := bp.failed[addr]; isFailed {
+			if now.Before(fail.until) {
+				blockedUntil = fail.until
+			} else {
 				delete(bp.failed, addr)
 			}
+		}
+		if cool, isCool := bp.cooldownUntil[addr]; isCool {
+			if now.Before(cool) {
+				if cool.After(blockedUntil) {
+					blockedUntil = cool
+				}
+			} else {
+				delete(bp.cooldownUntil, addr)
+			}
+		}
+		if blockedUntil.IsZero() {
 			chosen = addr
 			break
 		}
-		if earliestCooldownAddr == "" || fail.until.Before(earliestCooldownUntil) {
+		if earliestCooldownAddr == "" || blockedUntil.Before(earliestCooldownUntil) {
 			earliestCooldownAddr = addr
-			earliestCooldownUntil = fail.until
+			earliestCooldownUntil = blockedUntil
 		}
 	}
 
@@ -252,11 +278,21 @@ func (bp *brokerPool) acquire(connIdx int) (string, *TURNCreds, int, uint64, err
 
 // release frees connIdx's hold on addr so it can be reused cleanly.
 func (bp *brokerPool) release(connIdx int, addr string) {
+	bp.releaseWithGave(connIdx, addr, nil)
+}
+
+// releaseWithGave frees connIdx's hold on addr and records seatcool /
+// out-of-reach hold deadlines so a rapid reconnect does not outrun server-side
+// deallocation and trigger a spurious 486.
+func (bp *brokerPool) releaseWithGave(connIdx int, addr string, gave *gaveBack) {
 	bp.mu.Lock()
+	now := bp.currentTime()
+	releasedAddr := ""
 	changed := false
 	if addr != "" {
 		if holder, ok := bp.inUse[addr]; ok && holder == connIdx {
 			delete(bp.inUse, addr)
+			releasedAddr = addr
 			changed = true
 		}
 	}
@@ -264,9 +300,32 @@ func (bp *brokerPool) release(connIdx int, addr string) {
 		if addr == "" || assigned == addr {
 			if holder, exists := bp.inUse[assigned]; exists && holder == connIdx {
 				delete(bp.inUse, assigned)
+				if releasedAddr == "" {
+					releasedAddr = assigned
+				}
 				changed = true
 			}
 			delete(bp.connAssigned, connIdx)
+		}
+	}
+	if releasedAddr == "" {
+		releasedAddr = addr
+	}
+	if releasedAddr != "" && gave != nil {
+		if until, ok := gave.takeHold(); ok {
+			gave.take()
+			maxHold := now.Add(brokerQuotaCooldown)
+			if until.After(maxHold) {
+				until = maxHold
+			}
+			if until.After(now) && until.After(bp.cooldownUntil[releasedAddr]) {
+				bp.cooldownUntil[releasedAddr] = until
+			}
+		} else if at, ok := gave.take(); ok && brokerRelayCooldown > 0 {
+			until := at.Add(brokerRelayCooldown)
+			if until.After(now) && until.After(bp.cooldownUntil[releasedAddr]) {
+				bp.cooldownUntil[releasedAddr] = until
+			}
 		}
 	}
 	if changed {
@@ -306,6 +365,7 @@ func (bp *brokerPool) markAllocated(addr string) {
 	bp.mu.Lock()
 	if addr != "" {
 		delete(bp.failed, addr)
+		delete(bp.cooldownUntil, addr)
 	}
 	bp.authFailed = false
 	bp.authError = ""
@@ -339,6 +399,7 @@ func (bp *brokerPool) UpdateLease(next BrokerLease) error {
 	bp.lease = clean
 	if credsChanged {
 		bp.failed = make(map[string]brokerServerFailure)
+		bp.cooldownUntil = make(map[string]time.Time)
 	} else {
 		// Keep failures only for servers that are still present; clear newly added ones.
 		nextSet := make(map[string]struct{}, len(clean.Servers)+len(clean.BackupServers))
@@ -392,6 +453,7 @@ func (bp *brokerPool) Health() BrokerHealthSnapshot {
 		AuthError:        bp.authError,
 		NeedsRotation:    needsRotation,
 		UsingTCPFallback: bp.UseTCPFallback(),
+		UsingUDPFallback: bp.UseUDPFallback(),
 	}
 }
 
@@ -402,6 +464,20 @@ func (bp *brokerPool) statsSummary() (fresh, withCreds, size, distinctRelays int
 	total := len(bp.lease.Servers) + len(bp.lease.BackupServers)
 	healthy := bp.healthyCountLocked(now)
 	return healthy, total, total, len(bp.inUse), bp.authError
+}
+
+func (bp *brokerPool) omitRequestedAddressFamily() bool {
+	bp.mu.Lock()
+	v := bp.lease.OmitRequestedAddressFamily
+	bp.mu.Unlock()
+	return v
+}
+
+func (bp *brokerPool) sendRefreshZeroOnClose() bool {
+	bp.mu.Lock()
+	v := bp.lease.SendRefreshZeroOnClose
+	bp.mu.Unlock()
+	return v
 }
 
 func (bp *brokerPool) UseTCPFallback() bool {
@@ -417,15 +493,30 @@ func (bp *brokerPool) ClearUDPBlocked() {
 	bp.udpBlockedUntil.Store(0)
 }
 
+func (bp *brokerPool) UseUDPFallback() bool {
+	until := bp.tcpBlockedUntil.Load()
+	return until > 0 && bp.currentTime().UnixNano() < until
+}
+
+func (bp *brokerPool) MarkTCPBlocked() {
+	bp.tcpBlockedUntil.Store(bp.currentTime().Add(brokerTCPBlockedTTL).UnixNano())
+}
+
+func (bp *brokerPool) ClearTCPBlocked() {
+	bp.tcpBlockedUntil.Store(0)
+}
+
 func (bp *brokerPool) ResetNetworkState() {
 	bp.udpBlockedUntil.Store(0)
+	bp.tcpBlockedUntil.Store(0)
 	bp.mu.Lock()
-	// Clear transient reachability failures on a new physical network.
+	// Clear transient reachability failures and short cooldowns on a new physical network.
 	for addr, f := range bp.failed {
 		if !strings.Contains(f.reason, "486") && !strings.Contains(f.reason, "quota") {
 			delete(bp.failed, addr)
 		}
 	}
+	bp.cooldownUntil = make(map[string]time.Time)
 	bp.broadcastLocked()
 	bp.mu.Unlock()
 }

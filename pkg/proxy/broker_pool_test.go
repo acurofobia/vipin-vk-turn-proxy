@@ -232,6 +232,19 @@ func buildFakeTurnResponse(req *stun.Message, username, password string, relayIP
 		}
 		return resp.Raw, nil
 	}
+
+	if req.Type.Method == stun.MethodBinding {
+		resp, err := stun.Build(
+			stun.NewTransactionIDSetter(req.TransactionID),
+			stun.BindingSuccess,
+			&stun.XORMappedAddress{IP: net.IPv4(127, 0, 0, 1), Port: 54321},
+			stun.Fingerprint,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return resp.Raw, nil
+	}
 	return nil, nil
 }
 
@@ -567,5 +580,401 @@ func TestBrokerUDPBlockedExpiresAfterTTLandTCPAllocateBounded(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("stalled TCP allocate took %s, expected bounded by tcpAllocateTimeout", elapsed)
+	}
+}
+
+func TestBrokerTCPDefaultAndUDPFallbackWithTTLAndReset(t *testing.T) {
+	prevTCPTimeout := tcpAllocateTimeout
+	tcpAllocateTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { tcpAllocateTimeout = prevTCPTimeout })
+
+	// Bind a UDP fake TURN server and a TCP listener on the SAME port that
+	// accepts connections and blackholes STUN Allocate to trigger TCP->UDP fallback.
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer tcpLn.Close()
+	turnAddr := tcpLn.Addr().String()
+
+	udpSrv, err := net.ListenPacket("udp4", turnAddr)
+	if err != nil {
+		t.Fatalf("listen udp on %s: %v", turnAddr, err)
+	}
+	defer udpSrv.Close()
+
+	const user = "1796245000:888000"
+	const pass = "broker-udp-fallback"
+
+	// TCP blackhole: accept and stall.
+	go func() {
+		for {
+			c, aerr := tcpLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				_, _ = conn.Read(buf)
+				time.Sleep(2 * time.Second)
+			}(c)
+		}
+	}()
+
+	// UDP server: answer STUN/TURN cleanly.
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, rerr := udpSrv.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			msg := &stun.Message{Raw: append([]byte(nil), buf[:n]...)}
+			if derr := msg.Decode(); derr != nil {
+				continue
+			}
+			reply, berr := buildFakeTurnResponse(msg, user, pass, net.IPv4(127, 0, 0, 1), 42000)
+			if berr == nil && len(reply) > 0 {
+				_, _ = udpSrv.WriteTo(reply, from)
+			}
+		}
+	}()
+
+	lease := BrokerLease{
+		LeaseID:                "lease-tcp-default-udp-fb",
+		Provider:               "max",
+		Username:               user,
+		Credential:             pass,
+		Servers:                []string{turnAddr},
+		Streams:                1,
+		SendRefreshZeroOnClose: true,
+	}
+	p := NewProxy(Config{
+		PeerAddr:         "127.0.0.1:56000",
+		UseUDP:           false,
+		AllowUDPFallback: true,
+		NumConns:         1,
+		BrokerLease:      &lease,
+	})
+	defer p.Stop()
+	p.peer = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56000}
+
+	conn1, conn2 := connutil.AsyncPacketPipe()
+	defer conn1.Close()
+	defer conn2.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
+	var gave gaveBack
+	creds := &TURNCreds{Username: user, Password: pass, Address: turnAddr, Addresses: []string{turnAddr}}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runTURN(ctx, turnAddr, creds, conn2, 0, 0, 1, &gave, ready)
+	}()
+
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("runTURN failed instead of falling back to UDP: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for UDP fallback TURN allocation")
+	}
+
+	if !p.BrokerHealth().UsingUDPFallback {
+		t.Fatalf("expected UsingUDPFallback=true after TCP timeout + UDP success")
+	}
+
+	cancel()
+	<-done
+
+	// Verify TTL expiry and NetworkChanged() reset.
+	now := time.Unix(1_700_000_000, 0)
+	p.brokerPool.now = func() time.Time { return now }
+	p.brokerPool.MarkTCPBlocked()
+	if !p.brokerPool.UseUDPFallback() {
+		t.Fatalf("expected UseUDPFallback=true after MarkTCPBlocked")
+	}
+	now = now.Add(brokerTCPBlockedTTL + time.Second)
+	if p.brokerPool.UseUDPFallback() {
+		t.Fatalf("expected UseUDPFallback=false after brokerTCPBlockedTTL")
+	}
+
+	p.brokerPool.MarkTCPBlocked()
+	p.NetworkChanged()
+	if p.BrokerHealth().UsingUDPFallback {
+		t.Fatalf("expected UsingUDPFallback=false after NetworkChanged()")
+	}
+}
+
+func TestBrokerSendRefreshZeroOnCloseQuirkFalseSkipsDealloc(t *testing.T) {
+	udpSrv, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer udpSrv.Close()
+	turnAddr := udpSrv.LocalAddr().String()
+
+	const user = "1796245000:555001"
+	const pass = "broker-no-refresh0"
+
+	var mu sync.Mutex
+	sawRefreshZero := false
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, rerr := udpSrv.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			msg := &stun.Message{Raw: append([]byte(nil), buf[:n]...)}
+			if derr := msg.Decode(); derr != nil {
+				continue
+			}
+			if msg.Type.Method == stun.MethodRefresh {
+				if rawLT, gerr := msg.Get(stun.AttrLifetime); gerr == nil && len(rawLT) == 4 && binary.BigEndian.Uint32(rawLT) == 0 {
+					mu.Lock()
+					sawRefreshZero = true
+					mu.Unlock()
+				}
+			}
+			reply, berr := buildFakeTurnResponse(msg, user, pass, net.IPv4(127, 0, 0, 1), 43000)
+			if berr == nil && len(reply) > 0 {
+				_, _ = udpSrv.WriteTo(reply, from)
+			}
+		}
+	}()
+
+	lease := BrokerLease{
+		LeaseID:                "lease-no-refresh0",
+		Provider:               "max",
+		Username:               user,
+		Credential:             pass,
+		Servers:                []string{turnAddr},
+		Streams:                1,
+		SendRefreshZeroOnClose: false,
+	}
+	p := NewProxy(Config{
+		PeerAddr:    "127.0.0.1:56000",
+		UseUDP:      true,
+		NumConns:    1,
+		BrokerLease: &lease,
+	})
+	defer p.Stop()
+	p.peer = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56000}
+
+	conn1, conn2 := connutil.AsyncPacketPipe()
+	defer conn1.Close()
+	defer conn2.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
+	var gave gaveBack
+	creds := &TURNCreds{Username: user, Password: pass, Address: turnAddr, Addresses: []string{turnAddr}}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runTURN(ctx, turnAddr, creds, conn2, 0, 0, 1, &gave, ready)
+	}()
+
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("runTURN failed: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for ready")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for teardown")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sawRefreshZero {
+		t.Fatalf("expected no confirmed Refresh(0) when SendRefreshZeroOnClose=false")
+	}
+}
+
+func TestBrokerPoolSeatCooldownPrefersAlternateRelay(t *testing.T) {
+	lease := BrokerLease{
+		LeaseID:       "lease-cool",
+		Provider:      "max",
+		Username:      "u",
+		Credential:    "c",
+		Servers:       []string{"155.212.193.10:19302"},
+		BackupServers: []string{"155.212.207.14:19302"},
+		Streams:       1,
+	}
+	bp, err := newBrokerPool(lease)
+	if err != nil {
+		t.Fatalf("newBrokerPool: %v", err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	bp.now = func() time.Time { return now }
+
+	addr1, _, _, _, err := bp.acquire(0)
+	if err != nil || addr1 != lease.Servers[0] {
+		t.Fatalf("expected primary server, got %s err=%v", addr1, err)
+	}
+
+	var gave gaveBack
+	gave.note(now)
+	bp.releaseWithGave(0, addr1, &gave)
+
+	// Immediately after release, primary is cooling down, so backup should be chosen.
+	addr2, _, _, _, err := bp.acquire(0)
+	if err != nil || addr2 != lease.BackupServers[0] {
+		t.Fatalf("expected backup server while primary cools down, got %s err=%v", addr2, err)
+	}
+
+	// After cooldown expires, primary is eligible again.
+	bp.releaseWithGave(0, addr2, nil)
+	now = now.Add(brokerRelayCooldown + 100*time.Millisecond)
+	addr3, _, _, _, err := bp.acquire(0)
+	if err != nil || addr3 != lease.Servers[0] {
+		t.Fatalf("expected primary after cooldown expiry, got %s err=%v", addr3, err)
+	}
+}
+
+func TestBrokerSTUNBindingWakeProbeRestartsDeadLeg(t *testing.T) {
+	origInit := stunBindingInitialProbeDelay
+	origInterval := stunBindingKeepaliveInterval
+	origProbeTimeout := stunBindingProbeTimeout
+	origThrottle := stunBindingWakeThrottle
+	origRetry := stunBindingWakeRetryDelay
+	origJitter := stunBindingWakeJitterMax
+	stunBindingInitialProbeDelay = 30 * time.Millisecond
+	stunBindingKeepaliveInterval = 10 * time.Second
+	stunBindingProbeTimeout = 150 * time.Millisecond
+	stunBindingWakeThrottle = 0
+	stunBindingWakeRetryDelay = 30 * time.Millisecond
+	stunBindingWakeJitterMax = 0
+	t.Cleanup(func() {
+		stunBindingInitialProbeDelay = origInit
+		stunBindingKeepaliveInterval = origInterval
+		stunBindingProbeTimeout = origProbeTimeout
+		stunBindingWakeThrottle = origThrottle
+		stunBindingWakeRetryDelay = origRetry
+		stunBindingWakeJitterMax = origJitter
+	})
+
+	udpSrv, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer udpSrv.Close()
+	turnAddr := udpSrv.LocalAddr().String()
+
+	const user = "1796245000:555002"
+	const pass = "broker-stun-wake"
+
+	var mu sync.Mutex
+	dropBindings := false
+	bindingCount := 0
+	bindingAnswered := make(chan struct{}, 4)
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, rerr := udpSrv.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			msg := &stun.Message{Raw: append([]byte(nil), buf[:n]...)}
+			if derr := msg.Decode(); derr != nil {
+				continue
+			}
+			if msg.Type.Method == stun.MethodBinding {
+				mu.Lock()
+				drop := dropBindings
+				if !drop {
+					bindingCount++
+				}
+				mu.Unlock()
+				if drop {
+					continue
+				}
+				select {
+				case bindingAnswered <- struct{}{}:
+				default:
+				}
+			}
+			reply, berr := buildFakeTurnResponse(msg, user, pass, net.IPv4(127, 0, 0, 1), 44000)
+			if berr == nil && len(reply) > 0 {
+				_, _ = udpSrv.WriteTo(reply, from)
+			}
+		}
+	}()
+
+	lease := BrokerLease{
+		LeaseID:    "lease-stun-wake",
+		Provider:   "max",
+		Username:   user,
+		Credential: pass,
+		Servers:    []string{turnAddr},
+		Streams:    1,
+	}
+	p := NewProxy(Config{
+		PeerAddr:      "127.0.0.1:56000",
+		UseUDP:        true,
+		UseWrapA:      true,
+		WrapAPassword: "test-pass",
+		NumConns:      1,
+		BrokerLease:   &lease,
+	})
+	defer p.Stop()
+	p.peer = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56000}
+
+	conn1, conn2 := connutil.AsyncPacketPipe()
+	defer conn1.Close()
+	defer conn2.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ready := make(chan struct{})
+	var gave gaveBack
+	creds := &TURNCreds{Username: user, Password: pass, Address: turnAddr, Addresses: []string{turnAddr}}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runTURN(ctx, turnAddr, creds, conn2, 0, 0, 1, &gave, ready)
+	}()
+
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("runTURN failed early: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for ready")
+	}
+
+	// Wait for the initial STUN Binding probe (after 30ms) to confirm relay support.
+	select {
+	case <-bindingAnswered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("initial STUN Binding probe was not sent")
+	}
+	// Give the keepalive goroutine time to finish its 30ms initial probe too.
+	time.Sleep(80 * time.Millisecond)
+
+	// Blackhole further STUN Binding responses and trigger a wake broadcast.
+	mu.Lock()
+	dropBindings = true
+	mu.Unlock()
+	p.broadcastWake()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected clean leg exit on wake STUN failure, got error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("dead TURN leg did not exit after wake STUN Binding failure")
 	}
 }
