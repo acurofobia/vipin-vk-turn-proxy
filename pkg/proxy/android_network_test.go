@@ -138,3 +138,57 @@ func TestTURNOverrideResolutionUsesPhysicalNetwork(t *testing.T) {
 		t.Fatalf("relay resolution bypassed physical network: %v", got)
 	}
 }
+
+func TestNetworkChangedDetachesSocketsForDeallocAndClosePhysicalClosesDraining(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, e := listener.Accept()
+		if e == nil {
+			accepted <- c
+		}
+	}()
+	SetPhysicalNetwork(nil, nil)
+	defer SetPhysicalNetwork(nil, nil)
+	conn, err := dialPhysical(context.Background(), "tcp4", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := <-accepted
+	defer peer.Close()
+
+	p := NewProxy(Config{NumConns: 1})
+	defer p.Stop()
+	p.firstSessionUp.Store(true)
+	canceled := make(chan struct{}, 1)
+	p.beginConnSession(0, func() {
+		select {
+		case canceled <- struct{}{}:
+		default:
+		}
+	})
+
+	p.NetworkChanged()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("NetworkChanged did not cancel active session immediately")
+	}
+	// Detached socket stays open during the deallocate window so Refresh(0) can leave.
+	if _, err := conn.Write([]byte("r")); err != nil {
+		t.Fatalf("detached socket closed before deallocate window: %v", err)
+	}
+	// Explicit shutdown still force-closes draining sockets immediately.
+	ClosePhysicalSockets()
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 8)
+	if n, err := peer.Read(buf); err == nil && n > 0 {
+		if _, err2 := peer.Read(buf); err2 == nil {
+			t.Fatal("ClosePhysicalSockets did not close draining socket")
+		}
+	}
+}

@@ -21,11 +21,12 @@ import (
 // the system VPN is active; it never changes net.DefaultResolver.
 var physicalNetwork struct {
 	sync.RWMutex
-	protect func(int32) error
-	resolve func(string) ([]string, error)
-	sockets map[net.Conn]struct{}
-	epoch   uint64
-	stopped bool
+	protect  func(int32) error
+	resolve  func(string) ([]string, error)
+	sockets  map[net.Conn]struct{}
+	draining map[net.Conn]struct{}
+	epoch    uint64
+	stopped  bool
 }
 
 func SetPhysicalNetwork(protect func(int32) error, resolve func(string) ([]string, error)) {
@@ -40,6 +41,7 @@ func socketControl(network string, address string, raw syscall.RawConn) error {
 	if err := beforeDial(network, address); err != nil {
 		return err
 	}
+	isUDP4 := network == "udp4" || network == "udp"
 	physicalNetwork.RLock()
 	protect := physicalNetwork.protect
 	physicalNetwork.RUnlock()
@@ -47,10 +49,18 @@ func socketControl(network string, address string, raw syscall.RawConn) error {
 		if runtime.GOOS == "android" {
 			return errors.New("Android physical network is not configured")
 		}
+		if isUDP4 {
+			_ = raw.Control(func(fd uintptr) { disablePathMTUDiscovery(int(fd)) })
+		}
 		return nil
 	}
 	var protectErr error
-	if err := raw.Control(func(fd uintptr) { protectErr = protect(int32(fd)) }); err != nil {
+	if err := raw.Control(func(fd uintptr) {
+		if isUDP4 {
+			disablePathMTUDiscovery(int(fd))
+		}
+		protectErr = protect(int32(fd))
+	}); err != nil {
 		return err
 	}
 	return protectErr
@@ -128,6 +138,7 @@ type physicalConn struct {
 func (c *physicalConn) Close() error {
 	physicalNetwork.Lock()
 	delete(physicalNetwork.sockets, c)
+	delete(physicalNetwork.draining, c)
 	if c.beforeClose != nil {
 		c.beforeClose()
 		c.beforeClose = nil
@@ -199,20 +210,67 @@ func ClosePhysicalSockets() {
 
 // NetworkChanged retires sockets bound to the old physical network while
 // allowing replacement dials through the installation's current hooks.
+// When sessions are already running, detached sockets are kept open briefly
+// so UDP TURN allocations can send a confirmed Refresh(0) deallocate before
+// the safety-net timer force-closes any stragglers.
 func (p *Proxy) NetworkChanged() {
 	p.OnPathChange()
-	closePhysicalSockets(false)
-	p.OnPathUp()
+	oldSockets := detachPhysicalSockets()
+	if !p.firstSessionUp.Load() {
+		closeSocketList(oldSockets)
+		p.OnPathUp()
+		return
+	}
+	p.rotateGroupHello()
+	e := p.pathRestart.pathUp()
+	p.restartSessionsOlderThan(e, "network change")
+	if len(oldSockets) > 0 {
+		time.AfterFunc(deallocConfirmBudget+250*time.Millisecond, func() {
+			closeSocketList(oldSockets)
+		})
+	}
+}
+
+func detachPhysicalSockets() []net.Conn {
+	physicalNetwork.Lock()
+	sockets := physicalNetwork.sockets
+	physicalNetwork.sockets = nil
+	if len(sockets) > 0 && physicalNetwork.draining == nil {
+		physicalNetwork.draining = make(map[net.Conn]struct{}, len(sockets))
+	}
+	detached := make([]net.Conn, 0, len(sockets))
+	for conn := range sockets {
+		physicalNetwork.draining[conn] = struct{}{}
+		detached = append(detached, conn)
+	}
+	physicalNetwork.epoch++
+	physicalNetwork.stopped = false
+	physicalNetwork.Unlock()
+	if client := sessionClientIfCreated(); client != nil {
+		go client.CloseIdleConnections()
+	}
+	return detached
+}
+
+func closeSocketList(sockets []net.Conn) {
+	for _, conn := range sockets {
+		_ = conn.Close()
+	}
 }
 
 func closePhysicalSockets(stopped bool) {
 	physicalNetwork.Lock()
 	sockets := physicalNetwork.sockets
+	draining := physicalNetwork.draining
 	physicalNetwork.sockets = nil
+	physicalNetwork.draining = nil
 	physicalNetwork.epoch++
 	physicalNetwork.stopped = stopped
 	physicalNetwork.Unlock()
 	for conn := range sockets {
+		_ = conn.Close()
+	}
+	for conn := range draining {
 		_ = conn.Close()
 	}
 	if client := sessionClientIfCreated(); client != nil {
