@@ -18,8 +18,18 @@ const (
 )
 
 // udpAllocateTimeout bounds the UDP TURN Allocate attempt when AllowTCPFallback
-// is enabled, so UDP-blocked networks switch smoothly to TCP. Var for tests.
-var udpAllocateTimeout = 2500 * time.Millisecond
+// is enabled, so UDP-blocked networks switch smoothly to TCP without tripping
+// on brief mobile jitter. Var for tests.
+var udpAllocateTimeout = 3500 * time.Millisecond
+
+// tcpAllocateTimeout bounds TCP TURN Allocate attempts in broker mode so a
+// stalled TCP socket cannot hang a worker until pion's full transaction timeout.
+var tcpAllocateTimeout = 8 * time.Second
+
+// brokerUDPBlockedTTL caps how long the broker pool stays in TCP-only fallback
+// after a UDP allocate failure, so a transient mobile spike cannot trap the
+// entire session on TCP (which mobile carriers frequently RST). Var for tests.
+var brokerUDPBlockedTTL = 2 * time.Minute
 
 // BrokerLease describes a quota-safe TURN lease issued by the subscription backend.
 // Each stream uses a distinct TURN server IP so per-(TURN_IP, username) quota is respected.
@@ -124,7 +134,7 @@ type brokerPool struct {
 	wakeCh        chan struct{}
 	now           func() time.Time
 
-	udpBlocked atomic.Bool
+	udpBlockedUntil atomic.Int64 // UnixNano deadline until which UDP is skipped; 0 = try UDP
 }
 
 func newBrokerPool(lease BrokerLease) (*brokerPool, error) {
@@ -381,7 +391,7 @@ func (bp *brokerPool) Health() BrokerHealthSnapshot {
 		AuthFailed:       bp.authFailed,
 		AuthError:        bp.authError,
 		NeedsRotation:    needsRotation,
-		UsingTCPFallback: bp.udpBlocked.Load(),
+		UsingTCPFallback: bp.UseTCPFallback(),
 	}
 }
 
@@ -395,15 +405,20 @@ func (bp *brokerPool) statsSummary() (fresh, withCreds, size, distinctRelays int
 }
 
 func (bp *brokerPool) UseTCPFallback() bool {
-	return bp.udpBlocked.Load()
+	until := bp.udpBlockedUntil.Load()
+	return until > 0 && bp.currentTime().UnixNano() < until
 }
 
 func (bp *brokerPool) MarkUDPBlocked() {
-	bp.udpBlocked.Store(true)
+	bp.udpBlockedUntil.Store(bp.currentTime().Add(brokerUDPBlockedTTL).UnixNano())
+}
+
+func (bp *brokerPool) ClearUDPBlocked() {
+	bp.udpBlockedUntil.Store(0)
 }
 
 func (bp *brokerPool) ResetNetworkState() {
-	bp.udpBlocked.Store(false)
+	bp.udpBlockedUntil.Store(0)
 	bp.mu.Lock()
 	// Clear transient reachability failures on a new physical network.
 	for addr, f := range bp.failed {

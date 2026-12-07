@@ -486,10 +486,12 @@ type Proxy struct {
 	// where 7 conns went zombie because their last pong predated 7+
 	// quick wake events). Throttled per-conn at 30s to avoid pinging
 	// 50 conns × N times if the wake events come in rapid succession.
-	wakeMu            sync.RWMutex
-	wakeCh            chan struct{}
-	wakeEpoch         atomic.Uint64
-	lastActiveProbeAt []atomic.Int64
+	wakeMu              sync.RWMutex
+	wakeCh              chan struct{}
+	wakeEpoch           atomic.Uint64
+	lastActiveProbeAt   []atomic.Int64
+	connAllocUntil      []atomic.Int64 // per-conn wall-clock TURN allocation expiry (Unix sec); 0 = none/unknown
+	postWakeCheckActive atomic.Bool    // deduplicates one-shot WRAP-A post-wake liveness check
 
 	// Per-conn byte counters for diagnostic of throughput asymmetry.
 	// Incremented in runTURN's bridge: connTxBytes counts the DTLS-record
@@ -646,6 +648,7 @@ func NewProxy(cfg Config) *Proxy {
 		firstPingAt:       make([]atomic.Int64, cfg.NumConns),
 		firstPongAt:       make([]atomic.Int64, cfg.NumConns),
 		lastActiveProbeAt: make([]atomic.Int64, cfg.NumConns),
+		connAllocUntil:    make([]atomic.Int64, cfg.NumConns),
 		connTxBytes:       make([]atomic.Int64, cfg.NumConns),
 		connRxBytes:       make([]atomic.Int64, cfg.NumConns),
 		lastTxAt:          make([]atomic.Int64, cfg.NumConns),
@@ -1007,11 +1010,58 @@ func expectedRampTime(n int) time.Duration {
 	return connStartStagger
 }
 
+// startBrokerConnections launches all NumConns workers in parallel when using a
+// pre-provisioned brokerPool (each connIdx gets a distinct TURN relay IP, with
+// no VK API minting or captcha). Whichever stream completes TURN+DTLS+GETCONF
+// first signals bootstrap readiness while the remaining streams continue coming
+// up concurrently so WireGuard starts with multiple live TURN paths.
+func (p *Proxy) startBrokerConnections(sessCtx context.Context) error {
+	n := p.config.NumConns
+	if n < 1 {
+		n = 1
+	}
+	firstReady := make(chan struct{}, 1)
+	for i := 0; i < n; i++ {
+		p.wg.Add(1)
+		connIdx := i
+		go func() {
+			defer p.wg.Done()
+			if connIdx > 0 {
+				stagger := time.Duration(connIdx) * 50 * time.Millisecond
+				select {
+				case <-time.After(stagger):
+				case <-sessCtx.Done():
+					return
+				case <-p.ctx.Done():
+					return
+				}
+			}
+			_ = p.runConnection(sessCtx, p.linkID, firstReady, connIdx)
+		}()
+	}
+
+	select {
+	case <-firstReady:
+		return nil
+	case <-sessCtx.Done():
+		return sessCtx.Err()
+	case <-p.ctx.Done():
+		if terminal := p.TerminalError(); terminal != "" {
+			return errors.New(terminal)
+		}
+		return p.ctx.Err()
+	}
+}
+
 // startConnections launches all connection goroutines using the current session context.
 func (p *Proxy) startConnections() error {
 	p.sessMu.Lock()
 	sessCtx := p.sessCtx
 	p.sessMu.Unlock()
+
+	if p.brokerPool != nil {
+		return p.startBrokerConnections(sessCtx)
+	}
 
 	// Spawns conn 0; returns nil on success (readyCh fired), the error
 	// otherwise. Pulled out so the iOS-network-race retry below can re-
@@ -1417,6 +1467,67 @@ func (p *Proxy) ForceReconnect() {
 // user awake from 12:20 actively trying to use the network, but
 // recovery only completed at 12:26:08 via Condition 2 — a 6+ minute
 // outage observable to the user as "internet just doesn't work."
+// postWakeVerifyDelay bounds the one-shot post-wake liveness check for WRAP-A
+// sessions (which lack server probe-echo). Overridable in tests.
+var postWakeVerifyDelay = 10 * time.Second
+
+// allocExpiryReconnectMargin triggers immediate reconnect on wake / watchdog if
+// a TURN allocation is already past or within this margin of its wall-clock
+// lifetime (e.g. after Android Doze paused monotonic refresh timers).
+var allocExpiryReconnectMargin = 45 * time.Second
+
+// hasExpiredAllocations reports whether any live conn's TURN allocation has
+// expired (or is within margin of expiring) on the wall clock.
+func (p *Proxy) hasExpiredAllocations(now time.Time, margin time.Duration) bool {
+	cutoff := now.Add(margin).Unix()
+	for i := range p.connAllocUntil {
+		until := p.connAllocUntil[i].Load()
+		if until > 0 && cutoff >= until {
+			return true
+		}
+	}
+	return false
+}
+
+// schedulePostWakeVerify launches a deduplicated one-shot check after a device
+// wake/freeze in WRAP-A mode: if apps send >1 KB over the next postWakeVerifyDelay
+// and zero downlink bytes return, the tunnel died during sleep and is rebuilt
+// immediately instead of waiting for the longer watchdog window.
+func (p *Proxy) schedulePostWakeVerify() {
+	if !p.config.UseWrapA || p.activeConns.Load() == 0 {
+		return
+	}
+	if !p.postWakeCheckActive.CompareAndSwap(false, true) {
+		return
+	}
+	txBefore := p.txBytes.Load()
+	rxBefore := p.rxBytes.Load()
+	p.startWorker(func() {
+		defer p.postWakeCheckActive.Store(false)
+		timer := time.NewTimer(postWakeVerifyDelay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-p.ctx.Done():
+			return
+		}
+		if p.activeConns.Load() == 0 {
+			return
+		}
+		if p.hasExpiredAllocations(wallClock(), allocExpiryReconnectMargin) {
+			log.Printf("proxy: post-wake check — TURN allocation expired on wall clock, forcing reconnect")
+			p.ForceReconnect()
+			return
+		}
+		txDelta := p.txBytes.Load() - txBefore
+		if txDelta > 1024 && p.rxBytes.Load() == rxBefore {
+			log.Printf("proxy: post-wake check — %d bytes TX after wake with 0 RX in %s, forcing reconnect",
+				txDelta, postWakeVerifyDelay.Round(time.Second))
+			p.ForceReconnect()
+		}
+	})
+}
+
 func (p *Proxy) WakeHealthCheck() {
 	// Don't interfere with an in-progress captcha flow.
 	if v := p.captchaImageURL.Load(); v != nil {
@@ -1431,23 +1542,42 @@ func (p *Proxy) WakeHealthCheck() {
 		p.firstPionErrorTime.Store(0)
 	}
 
+	// Wall-clock TURN allocation check: during Android Doze / CPU suspend,
+	// monotonic refresh timers freeze while the relay's 600s lifetime keeps
+	// ticking. If allocations already expired by wall clock, reconnect at once.
+	if p.activeConns.Load() > 0 && p.hasExpiredAllocations(wallClock(), allocExpiryReconnectMargin) {
+		log.Printf("proxy: wake check — TURN allocation expired on wall clock during sleep, forcing reconnect")
+		p.ForceReconnect()
+		p.broadcastWake()
+		return
+	}
+
 	// TX-vs-RX cross-check: if the app sent a meaningful amount of data
 	// since the previous wake but the tunnel hasn't received anything
 	// recently, the tunnel is broken and the user is currently waiting.
-	// 4 KB threshold filters out bookkeeping noise (a single TLS handshake
-	// is ~5 KB, a DNS query+response is ~200 B). 90s RX-staleness is past
-	// any normal probe-pong cycle (probeInterval 30s × 2-3 cycles).
+	// Broker/WRAP-A mode uses tighter thresholds (no 30-conn VK 486 risk).
+	txMin := int64(4096)
+	rxStaleMax := 90 * time.Second
+	if p.brokerPool != nil {
+		txMin = 1024
+		rxStaleMax = 30 * time.Second
+	}
 	txNow := p.txBytes.Load()
 	txPrev := p.lastWakeTxBytes.Swap(txNow)
 	txDelta := txNow - txPrev
 	lastRecv := p.lastRecvTime.Load()
-	if txDelta > 4096 && lastRecv > 0 {
+	reconnected := false
+	if txDelta > txMin && lastRecv > 0 {
 		rxStale := time.Since(time.Unix(lastRecv, 0))
-		if rxStale > 90*time.Second {
+		if rxStale > rxStaleMax {
 			log.Printf("proxy: wake check — %d bytes TX since last wake but no RX for %s, forcing reconnect",
 				txDelta, rxStale.Round(time.Second))
 			p.ForceReconnect()
+			reconnected = true
 		}
+	}
+	if !reconnected {
+		p.schedulePostWakeVerify()
 	}
 
 	// Wake every per-conn probe goroutine. Each one will (subject to a
@@ -1562,58 +1692,55 @@ func (p *Proxy) runDiagnosticHeartbeat(ctx context.Context, window, interval tim
 }
 
 func (p *Proxy) runWatchdog() {
-	ticker := time.NewTicker(30 * time.Second)
+	tickInterval := 30 * time.Second
+	txThreshold := int64(4096)
+	rxStaleThreshold := 2 * time.Minute
+	zeroConnThreshold := 5 * time.Minute
+	if p.brokerPool != nil {
+		// Broker mode uses 4 distinct relay IPs with no VK 486 single-cred
+		// cascade or interactive captcha, so we can detect blackholes and
+		// post-sleep stalls much faster.
+		tickInterval = 15 * time.Second
+		txThreshold = 1024
+		rxStaleThreshold = 35 * time.Second
+		zeroConnThreshold = 45 * time.Second
+	}
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 
 	var zeroConnSince time.Time // when we first noticed zero connections
-	// Tick-gap detector: if the gap between two ticks far exceeds the 30s
-	// interval, our goroutine was suspended (iOS Network Extension freeze).
-	// During that time we couldn't observe packet receipt, so lastRecvTime
-	// is stale through no fault of the tunnel.
-	//
-	// Without this guard, a 6+ minute iOS freeze (common during overnight
-	// sleep) trips Condition 1 on wake even though all 30 conns are alive
-	// and well — see vpn.lte-wifi.0.log on 2026-04-30: 28 false-positive
-	// ForceReconnects between 01:29 and 04:15, each cascading through 486
-	// quota lockouts on all 4 cred slots for 10 minutes. Same pattern as
-	// the zombie-probe false positive (commit at proxy.go:1385) — timer
-	// goroutine pauses during freeze, and judging stale state on wake is
-	// always wrong because we ourselves were not running.
-	//
-	// Initialize lastTickAt to goroutine-creation time, NOT zero, so the
-	// first tick after a freeze that began before any tick-gap reference
-	// was established still detects the freeze. (Less critical for the
-	// watchdog since it starts once at proxy launch, but keeps the
-	// pattern consistent with the per-conn probe-goroutine fix.)
 	lastTickAt := time.Now()
+	lastWallAt := wallClock()
 
 	for {
 		select {
 		case <-ticker.C:
 			now := time.Now()
+			wallNow := wallClock()
 			gap := now.Sub(lastTickAt)
+			wallGap := wallNow.Sub(lastWallAt)
+			if wallGap > gap {
+				gap = wallGap
+			}
+			lastTickAt = now
+			lastWallAt = wallNow
 			if gap > 90*time.Second {
-				log.Printf("proxy: watchdog tick gap %s (freeze detected), resetting lastRecvTime",
-					gap.Round(time.Second))
-				p.lastRecvTime.Store(now.Unix())
-				// Pion errors that hit the counter during freeze are
-				// almost always freeze artifacts: refresh transactions
-				// issued pre-freeze get late responses post-wake (no
-				// matching transaction → counted), and TURN permissions
-				// that expired during the freeze return 400 Bad Request
-				// on the first post-wake refresh attempt. Reset both
-				// counters so Condition 2 only fires on errors that
-				// persist beyond 90s after this freeze ended. Defense
-				// in depth — WakeHealthCheck does the same on the
-				// Swift wake() callback path.
 				if cleared := p.pionTransientErrors.Swap(0); cleared > 0 {
 					log.Printf("proxy: watchdog cleared %d accumulated pion errors", cleared)
 				}
 				p.firstPionErrorTime.Store(0)
-				lastTickAt = now
+				if p.activeConns.Load() > 0 && p.hasExpiredAllocations(wallNow, allocExpiryReconnectMargin) {
+					log.Printf("proxy: watchdog tick gap %s (sleep/freeze) and TURN allocation expired on wall clock — forcing reconnect",
+						gap.Round(time.Second))
+					p.ForceReconnect()
+					continue
+				}
+				log.Printf("proxy: watchdog tick gap %s (freeze detected), resetting lastRecvTime",
+					gap.Round(time.Second))
+				p.lastRecvTime.Store(now.Unix())
+				p.schedulePostWakeVerify()
 				continue
 			}
-			lastTickAt = now
 
 			// Don't force reconnect while captcha is pending — a goroutine is
 			// already waiting for the user to solve it. ForceReconnect would
@@ -1627,26 +1754,19 @@ func (p *Proxy) runWatchdog() {
 			lastRecv := p.lastRecvTime.Load()
 			active := p.activeConns.Load()
 
+			if active > 0 && p.hasExpiredAllocations(wallNow, allocExpiryReconnectMargin) {
+				log.Printf("proxy: watchdog — TURN allocation expired on wall clock with %d active conns, forcing reconnect", active)
+				p.ForceReconnect()
+				continue
+			}
+
 			// Condition 1: User is sending but the tunnel isn't returning
-			// anything → dead tunnel. The TX-delta gate is critical: without
-			// it, a genuinely idle phone (lock-screen, no app traffic, just
-			// WireGuard keepalives at ~2 B/s) trips this every ~2 minutes
-			// because lastRecvTime — which only updates on DTLS-decrypted
-			// payload arrival, NOT on TURN refreshes — naturally goes stale
-			// when there's nothing to receive. Reproduced in vpn.wifi.5.log
-			// 2026-05-06: 1h+ stable wifi, no movement, one spurious
-			// ForceReconnect at 20:14 after 2 minutes of idle.
-			//
-			// 4 KB threshold and 2-minute RX-stale window match the equivalent
-			// gate in WakeHealthCheck (line 905-920). Below the threshold the
-			// user isn't meaningfully using the tunnel and a forced reconnect
-			// only buys churn (incl. fresh 486 cascade risk) without any
-			// observable improvement to user-perceived connectivity.
+			// anything → dead tunnel.
 			txNow := p.txBytes.Load()
 			txDelta := txNow - p.lastWatchdogTxBytes.Swap(txNow)
-			if txDelta > 4096 && lastRecv > 0 && active > 0 {
+			if txDelta > txThreshold && lastRecv > 0 && active > 0 {
 				elapsed := time.Since(time.Unix(lastRecv, 0))
-				if elapsed > 2*time.Minute {
+				if elapsed > rxStaleThreshold {
 					log.Printf("proxy: watchdog — %d bytes TX in last tick but no DTLS RX for %s with %d active conns, forcing reconnect",
 						txDelta, elapsed.Round(time.Second), active)
 					p.ForceReconnect()
@@ -1654,54 +1774,12 @@ func (p *Proxy) runWatchdog() {
 				}
 			}
 
-			// Condition 2 removed in build 66 (2026-05-09).
-			//
-			// Was: "5+ pion permission/binding errors AND first error
-			// >90s ago → ForceReconnect", originally tuned to catch slow
-			// silent degradation from vpn11.log where ~1 real VK rejection
-			// per 2-min refresh cycle accumulated over many cycles.
-			//
-			// Removed because the counter was monotonic with no natural
-			// decay: a single burst of post-wake errors (60+ in seconds
-			// from late refresh responses + permission re-establishment)
-			// would meet the threshold, and 90 seconds later — well after
-			// new conns had recovered and started carrying traffic — the
-			// watchdog would fire and kill the just-restored conns.
-			//
-			// Empirically across 5 observed incidents (vpn.wifi.0.log
-			// 2026-05-09 02:40 / 03:53 / 04:13 / 07:04 + vpn.wifi.7.log
-			// 2026-05-08): all 5 were false positives killing just-
-			// recovered conns after iOS-wake bursts. Zero true positives.
-			//
-			// pionTransientErrors counter is kept incrementing (line ~3169)
-			// for future diagnosis but no longer drives any action. If
-			// silent-degradation patterns resurface, reintroduce with
-			// per-conn error tagging that expires on conn death, OR
-			// sliding window with natural decay — NOT a monotonic counter.
-
 			// Condition 3: Zero active connections for too long.
-			// Conditions 1 and 2 both require active>0, so a hard
-			// bootstrap dead-end (e.g. all retry attempts hit cred-486
-			// → "first connection failed" → no more retries) leaves
-			// the watchdog mute and the tunnel stays down indefinitely.
-			// Observed in vpn.lte.0.log on 2026-04-29 at 09:05:52 —
-			// log just trails into background captcha activity with
-			// 0 active conns and no recovery.
-			//
-			// 5-minute threshold is long enough that the initial
-			// startup phase (typically 5-30s but can stretch to several
-			// minutes if the cred pool needs to fetch through captcha)
-			// finishes without us spuriously retrying it. After that,
-			// firing every 5 minutes gives saturated slots time to
-			// recover (3-minute markSaturated cooldown plus parked-conn
-			// wake-on-expiry, see broadcastSlotAvailable) between
-			// attempts and gives the cred-pool grower a window to fill
-			// new slots.
 			if active == 0 {
 				if zeroConnSince.IsZero() {
 					zeroConnSince = time.Now()
-				} else if time.Since(zeroConnSince) > 5*time.Minute {
-					log.Printf("proxy: watchdog — 0 active conns for 5+ min, forcing reconnect")
+				} else if time.Since(zeroConnSince) > zeroConnThreshold {
+					log.Printf("proxy: watchdog — 0 active conns for %s+, forcing reconnect", zeroConnThreshold.Round(time.Second))
 					zeroConnSince = time.Time{}
 					p.ForceReconnect()
 					continue
@@ -2225,6 +2303,14 @@ func (p *Proxy) runConnection(sessCtx context.Context, linkID string, readyCh ch
 		switch {
 		case p.sessionHook != nil: // a test seam, nil in production
 			err = p.sessionHook(connCtx, connIdx)
+			if err == nil && readyCh != nil && !signaled {
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
+				signaled = true
+				p.signalBootstrapDone(nil)
+			}
 		case p.config.UseWrapA:
 			err = p.runWrapASession(connCtx, linkID, readyCh, &signaled, connIdx)
 		case p.config.UseSrtp:
@@ -2279,7 +2365,7 @@ func (p *Proxy) runConnection(sessCtx context.Context, linkID string, readyCh ch
 		if err != nil {
 			duration := time.Since(start)
 			log.Printf("proxy: [conn %d] session ended after %s: %s", connIdx, duration.Round(time.Second), err)
-			if !signaled && readyCh != nil {
+			if !signaled && readyCh != nil && p.brokerPool == nil {
 				return err
 			}
 
@@ -2316,10 +2402,13 @@ func (p *Proxy) runConnection(sessCtx context.Context, linkID string, readyCh ch
 			// expiry now that armPauseAcquireBroadcastLocked fires on it — so most
 			// dormancies wake within ms of the pool unblocking, not at the cap.
 			if shortFailures >= 3 {
-				// Stagger dormancy wake-up: random 30-60s so all conns
-				// don't try to reconnect simultaneously (which used to
-				// cause Quota Reached before credpool's own protection).
+				// Stagger dormancy wake-up: random 30-60s in VK credpool mode,
+				// shorter 8-15s in brokerPool mode where each relay has its own
+				// cooldown and there is no VK 486 single-cred cascade.
 				dormantDuration := time.Duration(30+mathrand.Intn(30)) * time.Second
+				if p.brokerPool != nil {
+					dormantDuration = time.Duration(8+mathrand.Intn(7)) * time.Second
+				}
 				log.Printf("proxy: %d consecutive short failures, sleeping %s before retry", shortFailures, dormantDuration.Round(time.Second))
 				// slotAvailableCh wakes the conn early on any pool-state
 				// change that could plausibly let it succeed: a fresh
@@ -2362,12 +2451,12 @@ func (p *Proxy) runConnection(sessCtx context.Context, linkID string, readyCh ch
 				continue
 			}
 
-			// Staggered delay before reconnect: random 2-7s to avoid
-			// all connections hitting TURN server at the same instant.
-			// slotAvailableCh short-circuits the wait when an in-flight
-			// pool-state change makes immediate retry sensible — see
-			// dormancy comment above.
+			// Staggered delay before reconnect: random 2-7s in VK credpool mode,
+			// faster 0.5-2s in brokerPool mode (distinct relays per connIdx).
 			delay := time.Duration(2000+mathrand.Intn(5000)) * time.Millisecond
+			if p.brokerPool != nil {
+				delay = time.Duration(500+mathrand.Intn(1500)) * time.Millisecond
+			}
 			slotCh := p.wakeChannelFor(err)
 			if _, werr := p.waitRetry(sessCtx, connIdx, delay, slotCh, &floor, floored); werr != nil {
 				return werr
@@ -3183,6 +3272,19 @@ func (p *Proxy) runDirectSession(sessCtx context.Context, linkID string, readyCh
 	// second (relayjoin.go, seatcool.go).
 	var leg relayLeg
 	leg.gave.watch(connCancel, connIdx, p.config.UseUDP) // a session dead at the relay is ended at once — outofreach.go
+	if connIdx >= 0 && connIdx < len(p.connAllocUntil) {
+		leg.gave.life.onGrant = func(until time.Time) {
+			p.connAllocUntil[connIdx].Store(until.Unix())
+		}
+		defer p.connAllocUntil[connIdx].Store(0)
+	}
+	if p.brokerPool != nil && p.config.UseUDP {
+		leg.gave.life.onReaderEnded = func(msg string) {
+			if strings.Contains(msg, "tcp") && strings.Contains(msg, "connection reset by peer") {
+				p.brokerPool.ClearUDPBlocked()
+			}
+		}
+	}
 	defer func() { p.releaseLease(currentSlot, currentCreds, currentAddr, &leg.gave) }()
 
 	// The relay leg IS this session's transport; it is JOINED before the session
@@ -3369,7 +3471,21 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 	// allocation given back, by which the lease is released behind the relay's
 	// second (relayjoin.go, seatcool.go).
 	var leg relayLeg
+	leg.ready = make(chan struct{})
 	leg.gave.watch(connCancel, connIdx, p.config.UseUDP) // a session dead at the relay is ended at once — outofreach.go
+	if connIdx >= 0 && connIdx < len(p.connAllocUntil) {
+		leg.gave.life.onGrant = func(until time.Time) {
+			p.connAllocUntil[connIdx].Store(until.Unix())
+		}
+		defer p.connAllocUntil[connIdx].Store(0)
+	}
+	if p.brokerPool != nil && p.config.UseUDP {
+		leg.gave.life.onReaderEnded = func(msg string) {
+			if strings.Contains(msg, "tcp") && strings.Contains(msg, "connection reset by peer") {
+				p.brokerPool.ClearUDPBlocked()
+			}
+		}
+	}
 	defer func() { p.releaseLease(currentSlot, currentCreds, currentAddr, &leg.gave) }()
 
 	// TURN relay underneath (conn2 ↔ VK relay). Same pattern as
@@ -3379,6 +3495,14 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 	// return below, the early ones too (relayjoin.go).
 	turnDone, _ := p.goRunTURN(connCtx, &leg, turnAddr, creds, conn2, connIdx, credSlot, sessGen, connCancel)
 	defer p.joinRelayLeg(&leg, connCancel, connIdx)
+
+	// Start the DTLS handshake timeout clock only after the TURN leg has
+	// finished Allocate + CreatePermission (slow UDP->TCP fallback on mobile
+	// networks can otherwise burn attempt 1 before the relay can forward).
+	select {
+	case <-leg.ready:
+	case <-connCtx.Done():
+	}
 
 	dtlsStart := time.Now()
 	dtlsConn, err := dialDTLSWrapA(connCtx, wrapAPC, p.peer)
@@ -3531,6 +3655,10 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 					return
 				}
 				if strings.Contains(rerr.Error(), "timeout") || strings.Contains(rerr.Error(), "deadline exceeded") {
+					if leg.gave.life.expiredBy(wallClock()) {
+						log.Printf("proxy: [conn %d] WRAP-A read timeout with expired TURN allocation, reconnecting", connIdx)
+						return
+					}
 					elapsed := time.Since(deadlineSetAt)
 					if elapsed > 90*time.Second {
 						log.Printf("proxy: [conn %d] WRAP-A read elapsed %s (freeze detected), resetting lastRecvTime",
@@ -3538,8 +3666,12 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 						p.lastRecvTime.Store(time.Now().Unix())
 						continue
 					}
+					staleLimit := 3 * time.Minute
+					if p.brokerPool != nil {
+						staleLimit = 60 * time.Second
+					}
 					lastRecv := p.lastRecvTime.Load()
-					if lastRecv > 0 && time.Since(time.Unix(lastRecv, 0)) < 3*time.Minute {
+					if lastRecv > 0 && time.Since(time.Unix(lastRecv, 0)) < staleLimit {
 						continue
 					}
 					log.Printf("proxy: [conn %d] WRAP-A read timeout, tunnel stale, reconnecting", connIdx)
@@ -3567,6 +3699,66 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 	return nil
 }
 
+// wrapADTLSAttemptTimeouts bounds the first and second DTLS handshake attempts
+// inside dialDTLSWrapA. Attempt 1 fails faster (6s) to recover from a dropped
+// UDP ClientHello/ServerHello on mobile networks; attempt 2 gets a full 10s
+// budget over the same TURN allocation. Overridable in tests.
+var wrapADTLSAttemptTimeouts = [2]time.Duration{6 * time.Second, 10 * time.Second}
+
+// dtlsAttemptPacketConn wraps a shared PacketConn for one DTLS handshake
+// attempt. During HandshakeContext, pion/dtls closes its underlying net.Conn
+// internally on timeout before HandshakeContext even returns. Keeping
+// closeUnderlying == false until the handshake succeeds ensures a failed
+// attempt cannot close the shared AsyncPacketPipe; adopt() enables normal
+// close forwarding once the live DTLS session is established.
+type dtlsAttemptPacketConn struct {
+	net.PacketConn
+	detached        atomic.Bool
+	closeUnderlying atomic.Bool
+	inRead          sync.Mutex
+}
+
+func (c *dtlsAttemptPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	c.inRead.Lock()
+	defer c.inRead.Unlock()
+	if c.detached.Load() {
+		return 0, nil, net.ErrClosed
+	}
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if c.detached.Load() {
+		return 0, nil, net.ErrClosed
+	}
+	return n, addr, err
+}
+
+func (c *dtlsAttemptPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.detached.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *dtlsAttemptPacketConn) Close() error {
+	if c.closeUnderlying.Load() {
+		return c.PacketConn.Close()
+	}
+	c.detached.Store(true)
+	_ = c.PacketConn.SetReadDeadline(time.Unix(1, 0))
+	return nil
+}
+
+func (c *dtlsAttemptPacketConn) adopt() {
+	c.closeUnderlying.Store(true)
+}
+
+func (c *dtlsAttemptPacketConn) detach() {
+	c.detached.Store(true)
+	_ = c.PacketConn.SetReadDeadline(time.Unix(1, 0))
+	c.inRead.Lock()
+	_ = c.PacketConn.SetReadDeadline(time.Time{})
+	c.inRead.Unlock()
+}
+
 // dialDTLSWrapA dials a plain DTLS client over the WRAP-A transport using
 // amurcanov's exact config (single cipher TLS_ECDHE_ECDSA_WITH_AES_128_GCM_
 // SHA256, RequireExtendedMasterSecret, send-only 8-byte ConnectionID — from
@@ -3574,6 +3766,9 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 // retry: M3 saw a transient ~20s handshake timeout from UDP loss on the first
 // attempt that cleared on retry.
 func dialDTLSWrapA(ctx context.Context, transport net.PacketConn, peer *net.UDPAddr) (net.Conn, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	cert, err := selfsign.GenerateSelfSigned()
 	if err != nil {
 		return nil, err
@@ -3586,27 +3781,31 @@ func dialDTLSWrapA(ctx context.Context, transport net.PacketConn, peer *net.UDPA
 		ConnectionIDGenerator: dtls.OnlySendCIDGenerator(),
 	}
 	var lastErr error
-	for attempt := 1; attempt <= 2; attempt++ {
+	for attempt := 1; attempt <= len(wrapADTLSAttemptTimeouts); attempt++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		dconn, derr := dtls.Client(transport, peer, config)
+		attemptConn := &dtlsAttemptPacketConn{PacketConn: transport}
+		dconn, derr := dtls.Client(attemptConn, peer, config)
 		if derr != nil {
 			lastErr = derr
 			continue
 		}
-		hsCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		hsCtx, cancel := context.WithTimeout(ctx, wrapADTLSAttemptTimeouts[attempt-1])
 		herr := dconn.HandshakeContext(hsCtx)
 		cancel()
 		if herr == nil {
+			attemptConn.adopt()
 			return dconn, nil
 		}
-		_ = dconn.Close()
 		lastErr = herr
-		if ctx.Err() != nil {
-			break
+		attemptConn.detach()
+		_ = dconn.Close()
+		if attempt < len(wrapADTLSAttemptTimeouts) && ctx.Err() == nil {
+			log.Printf("proxy: WRAP-A DTLS handshake attempt %d failed: %v — retrying", attempt, herr)
+			continue
 		}
-		log.Printf("proxy: WRAP-A DTLS handshake attempt %d failed: %v — retrying", attempt, herr)
+		break
 	}
 	return nil, lastErr
 }
@@ -3793,6 +3992,10 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 
 	allocStart := time.Now()
 	tryUDP := p.config.UseUDP && !(p.brokerPool != nil && p.brokerPool.UseTCPFallback())
+	tcpBudget := time.Duration(0)
+	if p.brokerPool != nil {
+		tcpBudget = tcpAllocateTimeout
+	}
 	var (
 		turnConn  net.PacketConn
 		rawCloser io.Closer
@@ -3810,11 +4013,14 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 		)
 		if err == nil {
 			usedUDP = true
+			if p.brokerPool != nil {
+				p.brokerPool.ClearUDPBlocked()
+			}
 		} else if p.config.AllowTCPFallback && ctx.Err() == nil && !isQuotaError(err) && !isAuthError(err) {
 			log.Printf("proxy: [conn %d] UDP TURN allocate failed (%v), falling back to TCP for %s", connIdx, err, turnAddr)
 			allocStart = time.Now()
 			turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
-				ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, 0,
+				ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, tcpBudget,
 			)
 			if err == nil {
 				usedUDP = false
@@ -3825,7 +4031,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 		}
 	} else {
 		turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
-			ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, 0,
+			ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, tcpBudget,
 		)
 		usedUDP = false
 	}

@@ -109,9 +109,11 @@ type allocLife struct {
 	asks   sync.WaitGroup // the goroutines that ask the relay: joined behind the client's Close (wait)
 
 	// Set by the session before its client exists, never written again.
-	kill    func() // ends the session
-	connIdx int
-	udp     bool
+	kill          func() // ends the session
+	onGrant       func(until time.Time)
+	onReaderEnded func(msg string)
+	connIdx       int
+	udp           bool
 }
 
 // lifeHeard is what a session has HEARD of its allocation's life — read and
@@ -177,11 +179,31 @@ func (l *allocLife) granted(gen uint64, d time.Duration) {
 	if l == nil {
 		return
 	}
+	var cb func(time.Time)
+	var rawUntil time.Time
 	l.mu.Lock()
 	if gen == l.hears {
-		l.heard = lifeHeard{until: wallClock().Add(d + lifeSlack), granted: d}
+		now := wallClock()
+		rawUntil = now.Add(d)
+		l.heard = lifeHeard{until: rawUntil.Add(lifeSlack), granted: d}
+		cb = l.onGrant
 	}
 	l.mu.Unlock()
+	if cb != nil {
+		cb(rawUntil)
+	}
+}
+
+// expiredBy reports whether the last heard allocation grant has already passed
+// on the wall clock (returns false when no grant has been heard yet).
+func (l *allocLife) expiredBy(now time.Time) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	until := l.heard.until
+	l.mu.Unlock()
+	return !until.IsZero() && !now.Before(until)
 }
 
 // refreshAsked: pion is about to send a refresh. Until it is heard GRANTED it may
@@ -388,6 +410,9 @@ func (e *lifeEar) readerEnded(msg string) {
 		what = "connection refused: nobody was listening at the relay's address"
 	}
 	log.Printf("proxy: [conn %d] the relay socket's reader has ENDED (%s) — pion's client never reads again, so nothing the relay says will be heard on this session: ending it now, ahead of the probe's verdict", l.connIdx, what)
+	if l.onReaderEnded != nil {
+		l.onReaderEnded(msg)
+	}
 	if l.kill != nil {
 		l.kill()
 	}

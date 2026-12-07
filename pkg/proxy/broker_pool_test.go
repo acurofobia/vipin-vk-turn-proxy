@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -470,5 +471,101 @@ func TestBrokerUDPFallbackToTCPAndResetOnNetworkChanged(t *testing.T) {
 	p.NetworkChanged()
 	if p.BrokerHealth().UsingTCPFallback {
 		t.Fatalf("expected UsingTCPFallback=false after NetworkChanged()")
+	}
+}
+
+func TestBrokerUDPBlockedExpiresAfterTTLandTCPAllocateBounded(t *testing.T) {
+	lease := BrokerLease{
+		LeaseID:    "lease-ttl",
+		Provider:   "max",
+		Username:   "1796245000:111",
+		Credential: "secret",
+		Servers:    []string{"155.212.193.10:19302"},
+		Streams:    1,
+	}
+	bp, err := newBrokerPool(lease)
+	if err != nil {
+		t.Fatalf("newBrokerPool: %v", err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	bp.now = func() time.Time { return now }
+
+	bp.MarkUDPBlocked()
+	if !bp.UseTCPFallback() || !bp.Health().UsingTCPFallback {
+		t.Fatalf("expected TCP fallback immediately after MarkUDPBlocked")
+	}
+
+	// Still active before TTL expires.
+	now = now.Add(brokerUDPBlockedTTL - time.Second)
+	if !bp.UseTCPFallback() {
+		t.Fatalf("expected TCP fallback before TTL expires")
+	}
+
+	// Automatically expires after TTL so transient mobile spikes recover to UDP.
+	now = now.Add(2 * time.Second)
+	if bp.UseTCPFallback() || bp.Health().UsingTCPFallback {
+		t.Fatalf("expected TCP fallback to expire after brokerUDPBlockedTTL")
+	}
+
+	// ClearUDPBlocked immediately restores UDP (used on TCP RST).
+	bp.MarkUDPBlocked()
+	if !bp.UseTCPFallback() {
+		t.Fatalf("expected TCP fallback after re-marking")
+	}
+	bp.ClearUDPBlocked()
+	if bp.UseTCPFallback() {
+		t.Fatalf("expected ClearUDPBlocked to re-enable UDP immediately")
+	}
+
+	// Stalled TCP TURN server must fail within tcpAllocateTimeout rather than hanging.
+	prevTCPTimeout := tcpAllocateTimeout
+	tcpAllocateTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { tcpAllocateTimeout = prevTCPTimeout })
+
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer tcpLn.Close()
+	go func() {
+		c, aerr := tcpLn.Accept()
+		if aerr != nil {
+			return
+		}
+		defer c.Close()
+		// Accept TCP connection but never reply to STUN Allocate.
+		buf := make([]byte, 512)
+		_, _ = c.Read(buf)
+		time.Sleep(2 * time.Second)
+	}()
+
+	turnAddr := tcpLn.Addr().String()
+	lease.Servers = []string{turnAddr}
+	p := NewProxy(Config{
+		PeerAddr:         "127.0.0.1:56000",
+		UseUDP:           false,
+		AllowTCPFallback: true,
+		NumConns:         1,
+		BrokerLease:      &lease,
+	})
+	defer p.Stop()
+	p.peer = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56000}
+
+	conn1, conn2 := connutil.AsyncPacketPipe()
+	defer conn1.Close()
+	defer conn2.Close()
+
+	var gave gaveBack
+	creds := &TURNCreds{Username: lease.Username, Password: lease.Credential, Address: turnAddr, Addresses: []string{turnAddr}}
+	start := time.Now()
+	rerr := p.runTURN(context.Background(), turnAddr, creds, conn2, 0, 0, 1, &gave, nil)
+	if rerr == nil {
+		t.Fatalf("expected timeout error from stalled TCP TURN relay")
+	}
+	if !strings.Contains(rerr.Error(), "timeout") {
+		t.Fatalf("expected timeout error from stalled TCP TURN relay, got: %v", rerr)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("stalled TCP allocate took %s, expected bounded by tcpAllocateTimeout", elapsed)
 	}
 }
