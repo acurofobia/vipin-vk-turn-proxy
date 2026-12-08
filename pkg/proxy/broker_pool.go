@@ -14,7 +14,16 @@ import (
 const (
 	brokerQuotaCooldown       = 90 * time.Second
 	brokerUnreachableCooldown = 60 * time.Second
-	brokerMaxStreams          = 8
+	brokerMaxStreams          = 12
+)
+
+// brokerTCPDegradeWindow and brokerTCPDegradeThreshold govern post-Allocate
+// TCP->UDP fallback when TCP TURN allocations succeed initially but then suffer
+// repeated TCP resets or WRAP-A DTLS timeouts on mobile DPI/CGNAT networks.
+// Vars for tests.
+var (
+	brokerTCPDegradeWindow    = 60 * time.Second
+	brokerTCPDegradeThreshold = 2
 )
 
 // brokerRelayCooldown is the short "relay's second" cooldown after a clean
@@ -144,6 +153,7 @@ type brokerPool struct {
 	stamp         uint64
 	wakeCh        chan struct{}
 	now           func() time.Time
+	tcpFailures   []time.Time
 
 	udpBlockedUntil atomic.Int64 // UnixNano deadline until which UDP is skipped (UseUDP=true); 0 = try UDP
 	tcpBlockedUntil atomic.Int64 // UnixNano deadline until which TCP is skipped (UseUDP=false); 0 = try TCP
@@ -328,10 +338,26 @@ func (bp *brokerPool) releaseWithGave(connIdx int, addr string, gave *gaveBack) 
 			}
 		}
 	}
-	if changed {
+	// Only broadcast slot-available when the released relay is actually ready
+	// to accept a fresh allocation; broadcasting for failed or cooling relays
+	// wakes dormant workers immediately and causes a tight 486 retry storm.
+	if changed && bp.isServerReadyLocked(releasedAddr, now) {
 		bp.broadcastLocked()
 	}
 	bp.mu.Unlock()
+}
+
+func (bp *brokerPool) isServerReadyLocked(addr string, now time.Time) bool {
+	if addr == "" {
+		return false
+	}
+	if f, bad := bp.failed[addr]; bad && now.Before(f.until) {
+		return false
+	}
+	if cool, isCool := bp.cooldownUntil[addr]; isCool && now.Before(cool) {
+		return false
+	}
+	return true
 }
 
 // markFailed records a relay failure (486 quota, 401 auth, or unreachable)
@@ -357,7 +383,9 @@ func (bp *brokerPool) markFailed(addr string, reason string, authErr bool) {
 	if bp.healthyCountLocked(now) < bp.lease.Streams {
 		bp.needsRotation = true
 	}
-	bp.broadcastLocked()
+	// Do not broadcast wakeCh on failure: marking a relay failed never adds
+	// healthy capacity, and waking other sleeping workers defeats dormancy
+	// when all relays are returning 486.
 	bp.mu.Unlock()
 }
 
@@ -504,12 +532,60 @@ func (bp *brokerPool) MarkTCPBlocked() {
 
 func (bp *brokerPool) ClearTCPBlocked() {
 	bp.tcpBlockedUntil.Store(0)
+	bp.mu.Lock()
+	bp.tcpFailures = nil
+	bp.mu.Unlock()
+}
+
+// ClearTCPBlockedIfBefore clears an expired or older tcpBlockedUntil marker
+// without overwriting a fresher MarkTCPBlocked set concurrently while a TCP
+// allocate was already in flight.
+func (bp *brokerPool) ClearTCPBlockedIfBefore(at time.Time) {
+	until := bp.tcpBlockedUntil.Load()
+	if until > 0 && until <= at.UnixNano() {
+		bp.tcpBlockedUntil.CompareAndSwap(until, 0)
+	}
+}
+
+// RecordTCPDegradation tracks post-Allocate TCP failures (e.g. TCP RST or
+// WRAP-A DTLS handshake timeouts over TCP) within brokerTCPDegradeWindow and
+// switches the pool to UDP fallback once brokerTCPDegradeThreshold is reached.
+func (bp *brokerPool) RecordTCPDegradation(reason string) (switched bool, count int) {
+	_ = reason
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+
+	now := bp.currentTime()
+	cutoff := now.Add(-brokerTCPDegradeWindow)
+	kept := bp.tcpFailures[:0]
+	for _, ts := range bp.tcpFailures {
+		if !ts.Before(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, now)
+	bp.tcpFailures = kept
+	count = len(kept)
+
+	threshold := brokerTCPDegradeThreshold
+	if threshold < 1 {
+		threshold = 1
+	}
+	if count >= threshold {
+		until := bp.tcpBlockedUntil.Load()
+		alreadyBlocked := until > 0 && now.UnixNano() < until
+		bp.tcpBlockedUntil.Store(now.Add(brokerTCPBlockedTTL).UnixNano())
+		bp.tcpFailures = nil
+		switched = !alreadyBlocked
+	}
+	return switched, count
 }
 
 func (bp *brokerPool) ResetNetworkState() {
 	bp.udpBlockedUntil.Store(0)
 	bp.tcpBlockedUntil.Store(0)
 	bp.mu.Lock()
+	bp.tcpFailures = nil
 	// Clear transient reachability failures and short cooldowns on a new physical network.
 	for addr, f := range bp.failed {
 		if !strings.Contains(f.reason, "486") && !strings.Contains(f.reason, "quota") {

@@ -3283,13 +3283,7 @@ func (p *Proxy) runDirectSession(sessCtx context.Context, linkID string, readyCh
 		}
 		defer p.connAllocUntil[connIdx].Store(0)
 	}
-	if p.brokerPool != nil && p.config.UseUDP {
-		leg.gave.life.onReaderEnded = func(msg string) {
-			if strings.Contains(msg, "tcp") && strings.Contains(msg, "connection reset by peer") {
-				p.brokerPool.ClearUDPBlocked()
-			}
-		}
-	}
+	p.attachBrokerReaderEndedHook(&leg, connIdx)
 	defer func() { p.releaseLease(currentSlot, currentCreds, currentAddr, &leg.gave) }()
 
 	// The relay leg IS this session's transport; it is JOINED before the session
@@ -3450,6 +3444,34 @@ func (p *Proxy) runDirectSession(sessCtx context.Context, linkID string, readyCh
 // sender / zombie watchdog (amurcanov's server has no probe-echo); self-
 // healing rides the global no-RX watchdog + the per-conn read-deadline
 // staleness check below.
+// attachBrokerReaderEndedHook wires pion's relay-reader-exit signal to the
+// brokerPool transport fallback state. In UDP-default mode a TCP RST clears the
+// UDP-blocked cache; in TCP-default mode repeated TCP resets degrade to UDP.
+func (p *Proxy) attachBrokerReaderEndedHook(leg *relayLeg, connIdx int) {
+	if p.brokerPool == nil {
+		return
+	}
+	if p.config.UseUDP {
+		leg.gave.life.onReaderEnded = func(msg string) {
+			if strings.Contains(msg, "tcp") && strings.Contains(msg, "connection reset by peer") {
+				p.brokerPool.ClearUDPBlocked()
+			}
+		}
+		return
+	}
+	if p.config.AllowUDPFallback {
+		leg.gave.life.onReaderEnded = func(msg string) {
+			if strings.Contains(msg, "tcp") &&
+				(strings.Contains(msg, "connection reset by peer") || strings.Contains(msg, "broken pipe")) {
+				if switched, count := p.brokerPool.RecordTCPDegradation("reader_reset"); switched {
+					log.Printf("proxy: [conn %d] TCP TURN degraded (%d resets in %s) — falling back to UDP for %s",
+						connIdx, count, brokerTCPDegradeWindow, brokerTCPBlockedTTL)
+				}
+			}
+		}
+	}
+}
+
 func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh chan<- struct{}, signaled *bool, connIdx int) error {
 	_ = linkID // reserved for per-link logging parity with the DTLS path
 	connCtx, connCancel := context.WithCancel(sessCtx)
@@ -3484,13 +3506,7 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 		}
 		defer p.connAllocUntil[connIdx].Store(0)
 	}
-	if p.brokerPool != nil && p.config.UseUDP {
-		leg.gave.life.onReaderEnded = func(msg string) {
-			if strings.Contains(msg, "tcp") && strings.Contains(msg, "connection reset by peer") {
-				p.brokerPool.ClearUDPBlocked()
-			}
-		}
-	}
+	p.attachBrokerReaderEndedHook(&leg, connIdx)
 	defer func() { p.releaseLease(currentSlot, currentCreds, currentAddr, &leg.gave) }()
 
 	// TURN relay underneath (conn2 ↔ VK relay). Same pattern as
@@ -3513,8 +3529,9 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 	dtlsConn, err := dialDTLSWrapA(connCtx, wrapAPC, p.peer)
 	if err != nil {
 		connCancel()
+		var turnErr error
 		select {
-		case turnErr := <-turnDone:
+		case turnErr = <-turnDone:
 			if turnErr != nil {
 				// Mirror runDTLSSession's error attribution so quota / auth
 				// failures land on the slot that actually carried the cred.
@@ -3539,6 +3556,14 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 				return fmt.Errorf("WRAP-A DTLS failed: %w (TURN error: %v)", err, turnErr)
 			}
 		default:
+		}
+		if p.brokerPool != nil && !p.config.UseUDP && p.config.AllowUDPFallback &&
+			sessCtx.Err() == nil && leg.gave.life.isUsedTCP() &&
+			(turnErr == nil || (!isQuotaError(turnErr) && !isAuthError(turnErr))) {
+			if switched, count := p.brokerPool.RecordTCPDegradation("wrap_a_dtls_failed"); switched {
+				log.Printf("proxy: [conn %d] TCP TURN degraded (%d post-allocate failures in %s, WRAP-A DTLS failed) — falling back to UDP for %s",
+					connIdx, count, brokerTCPDegradeWindow, brokerTCPBlockedTTL)
+			}
 		}
 		return fmt.Errorf("WRAP-A DTLS: %w", err)
 	}
@@ -4062,7 +4087,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 			if err == nil {
 				usedUDP = false
 				if p.brokerPool != nil {
-					p.brokerPool.ClearTCPBlocked()
+					p.brokerPool.ClearTCPBlockedIfBefore(allocStart)
 				}
 			} else if p.config.AllowUDPFallback && ctx.Err() == nil && !isQuotaError(err) && !isAuthError(err) {
 				log.Printf("proxy: [conn %d] TCP TURN allocate failed (%v), falling back to UDP for %s", connIdx, err, turnAddr)
@@ -4081,12 +4106,25 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 			turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
 				ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, true, udpAllocateTimeout,
 			)
-			usedUDP = true
+			if err == nil {
+				usedUDP = true
+			} else if ctx.Err() == nil && !isQuotaError(err) && !isAuthError(err) {
+				log.Printf("proxy: [conn %d] UDP fallback TURN allocate failed (%v), retrying TCP for %s", connIdx, err, turnAddr)
+				if p.brokerPool != nil {
+					p.brokerPool.ClearTCPBlocked()
+				}
+				allocStart = time.Now()
+				turnConn, rawCloser, client, relayConn, err = p.allocateTURNOnce(
+					ctx, turnAddr, turnUDPAddr, creds, connIdx, slotIdx, gave, false, tcpBudget,
+				)
+				usedUDP = false
+			}
 		}
 	}
 	if err != nil {
 		return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, err)
 	}
+	gave.lifeOf().setUsedTCP(!usedUDP)
 	defer rawCloser.Close()
 	// Whatever asks the relay on this allocation's behalf (outofreach.go) is
 	// joined behind the client's Close, which ends a pending question.
@@ -4425,6 +4463,13 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 				// above (WRAP-A, direct) meets the relay's refusal HERE, and the
 				// pool hears it from here (peerrefused.go).
 				_ = p.relayRefusedPeer(connIdx, turnAddr, attempt, err)
+				if !usedUDP && p.brokerPool != nil && !p.config.UseUDP && p.config.AllowUDPFallback &&
+					ctx.Err() == nil && strings.Contains(err.Error(), "all retransmissions failed") {
+					if switched, count := p.brokerPool.RecordTCPDegradation("tx_rtx_failed"); switched {
+						log.Printf("proxy: [conn %d] TCP TURN degraded (%d post-allocate failures in %s, relay write retransmissions failed) — falling back to UDP for %s",
+							connIdx, count, brokerTCPDegradeWindow, brokerTCPBlockedTTL)
+					}
+				}
 				if ctx.Err() == nil {
 					log.Printf("proxy: [conn %d] runTURN conn2→relay: WriteTo error: %v (ctx=%v)", connIdx, err, ctx.Err())
 				}

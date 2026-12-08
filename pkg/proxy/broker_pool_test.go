@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/cbeuw/connutil"
 	"github.com/pion/stun/v3"
+	"github.com/pion/turn/v5"
 )
 
 func TestBrokerPoolOneAllocPerIPAndFailover(t *testing.T) {
@@ -976,5 +978,300 @@ func TestBrokerSTUNBindingWakeProbeRestartsDeadLeg(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("dead TURN leg did not exit after wake STUN Binding failure")
+	}
+}
+
+func TestBrokerPoolWakeChannelDoesNotFireOnFailureOrCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 8, 9, 21, 20, 0, time.UTC)
+	lease := BrokerLease{
+		LeaseID:    "lease-wake-guard",
+		Provider:   "max",
+		Username:   "user-1",
+		Credential: "cred-1",
+		Servers: []string{
+			"155.212.193.12:19302",
+			"155.212.197.1:19302",
+		},
+		Streams: 2,
+	}
+	bp, err := newBrokerPool(lease)
+	if err != nil {
+		t.Fatalf("newBrokerPool: %v", err)
+	}
+	bp.now = func() time.Time { return now }
+
+	closed := func(ch <-chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+
+	addr0, _, _, _, err := bp.acquire(0)
+	if err != nil {
+		t.Fatalf("acquire(0): %v", err)
+	}
+	addr1, _, _, _, err := bp.acquire(1)
+	if err != nil {
+		t.Fatalf("acquire(1): %v", err)
+	}
+
+	// 1. Failing a relay (486) and releasing it must NOT wake dormant workers.
+	ch := bp.wakeChannel()
+	bp.markFailed(addr0, "quota_486", false)
+	if closed(ch) {
+		t.Fatalf("markFailed closed wakeChannel and would wake dormant workers into a 486 storm")
+	}
+	bp.releaseWithGave(0, addr0, nil)
+	if closed(ch) {
+		t.Fatalf("releaseWithGave closed wakeChannel for a relay in 486 cooldown")
+	}
+
+	// 2. Releasing a relay that enters short seatcool must NOT wake dormant workers.
+	var gave gaveBack
+	gave.note(now)
+	bp.releaseWithGave(1, addr1, &gave)
+	if closed(ch) {
+		t.Fatalf("releaseWithGave closed wakeChannel for a relay still in seatcool")
+	}
+
+	// 3. Releasing a healthy, non-cooling relay DOES wake waiters.
+	now = now.Add(brokerRelayCooldown + time.Second)
+	addrReady, _, _, _, err := bp.acquire(1)
+	if err != nil {
+		t.Fatalf("re-acquire(1): %v", err)
+	}
+	ch = bp.wakeChannel()
+	bp.release(1, addrReady)
+	if !closed(ch) {
+		t.Fatalf("release of a ready healthy relay did not close wakeChannel")
+	}
+
+	// 4. Hot lease rotation DOES wake dormant workers immediately.
+	ch = bp.wakeChannel()
+	rotated := lease
+	rotated.LeaseID = "lease-wake-guard-2"
+	rotated.Username = "user-2"
+	rotated.Credential = "cred-2"
+	if err := bp.UpdateLease(rotated); err != nil {
+		t.Fatalf("UpdateLease: %v", err)
+	}
+	if !closed(ch) {
+		t.Fatalf("UpdateLease did not close wakeChannel")
+	}
+
+	// 5. Network reset DOES wake dormant workers immediately.
+	ch = bp.wakeChannel()
+	bp.ResetNetworkState()
+	if !closed(ch) {
+		t.Fatalf("ResetNetworkState did not close wakeChannel")
+	}
+}
+
+func TestBrokerPoolRecordTCPDegradationAndStreamCap(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 34, 0, 0, time.UTC)
+	servers := make([]string, 10)
+	for i := range servers {
+		servers[i] = fmt.Sprintf("198.51.100.%d:19302", i+1)
+	}
+	lease := BrokerLease{
+		LeaseID:    "lease-tcp-degrade",
+		Provider:   "max",
+		Username:   "user-1",
+		Credential: "cred-1",
+		Servers:    servers,
+		Streams:    10,
+	}
+	bp, err := newBrokerPool(lease)
+	if err != nil {
+		t.Fatalf("newBrokerPool: %v", err)
+	}
+	if bp.lease.Streams != 10 {
+		t.Fatalf("expected 10 streams to be accepted, got %d", bp.lease.Streams)
+	}
+	bp.now = func() time.Time { return now }
+
+	// Single reset does not switch yet.
+	switched, count := bp.RecordTCPDegradation("reader_reset")
+	if switched || count != 1 || bp.UseUDPFallback() {
+		t.Fatalf("expected 1st reset to stay on TCP, got switched=%v count=%d fallback=%v", switched, count, bp.UseUDPFallback())
+	}
+
+	// After window expires, the old reset is pruned so next one is count=1 again.
+	now = now.Add(brokerTCPDegradeWindow + time.Second)
+	switched, count = bp.RecordTCPDegradation("reader_reset")
+	if switched || count != 1 || bp.UseUDPFallback() {
+		t.Fatalf("expected stale reset to prune, got switched=%v count=%d fallback=%v", switched, count, bp.UseUDPFallback())
+	}
+
+	// Second reset inside window flips to UDP fallback.
+	now = now.Add(5 * time.Second)
+	allocStartedBefore := now.Add(-1 * time.Second)
+	switched, count = bp.RecordTCPDegradation("wrap_a_dtls_failed")
+	if !switched || count != 2 || !bp.UseUDPFallback() {
+		t.Fatalf("expected 2nd reset to switch to UDP fallback, got switched=%v count=%d fallback=%v", switched, count, bp.UseUDPFallback())
+	}
+
+	// An older in-flight TCP allocate completing must not wipe the fresher fallback.
+	bp.ClearTCPBlockedIfBefore(allocStartedBefore)
+	if !bp.UseUDPFallback() {
+		t.Fatalf("ClearTCPBlockedIfBefore wiped a newer MarkTCPBlocked")
+	}
+
+	// ResetNetworkState clears both fallback and failure window.
+	bp.ResetNetworkState()
+	if bp.UseUDPFallback() {
+		t.Fatalf("ResetNetworkState did not clear UDP fallback")
+	}
+	switched, count = bp.RecordTCPDegradation("reader_reset")
+	if switched || count != 1 {
+		t.Fatalf("expected cleared failure window after ResetNetworkState, got switched=%v count=%d", switched, count)
+	}
+}
+
+func TestBrokerUDPFallbackRecoversToTCPWhenUDPBlocked(t *testing.T) {
+	prevUDPTimeout := udpAllocateTimeout
+	udpAllocateTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { udpAllocateTimeout = prevUDPTimeout })
+
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer tcpLn.Close()
+	turnAddr := tcpLn.Addr().String()
+
+	// UDP blackhole on the same port.
+	udpSrv, err := net.ListenPacket("udp4", turnAddr)
+	if err != nil {
+		t.Fatalf("listen udp on %s: %v", turnAddr, err)
+	}
+	defer udpSrv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, rerr := udpSrv.ReadFrom(buf); rerr != nil {
+				return
+			}
+		}
+	}()
+
+	const user = "1796245000:888999"
+	const pass = "broker-tcp-recovery"
+
+	// TCP server answers STUN/TURN cleanly via STUNConn framing.
+	go func() {
+		for {
+			c, aerr := tcpLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				sc := turn.NewSTUNConn(conn)
+				buf := make([]byte, 2048)
+				for {
+					n, _, rerr := sc.ReadFrom(buf)
+					if rerr != nil {
+						return
+					}
+					msg := &stun.Message{Raw: append([]byte(nil), buf[:n]...)}
+					if derr := msg.Decode(); derr != nil {
+						continue
+					}
+					reply, berr := buildFakeTurnResponse(msg, user, pass, net.IPv4(127, 0, 0, 1), 43000)
+					if berr == nil && len(reply) > 0 {
+						_, _ = sc.WriteTo(reply, nil)
+					}
+				}
+			}(c)
+		}
+	}()
+
+	lease := BrokerLease{
+		LeaseID:                "lease-udp-fb-recover-tcp",
+		Provider:               "max",
+		Username:               user,
+		Credential:             pass,
+		Servers:                []string{turnAddr},
+		Streams:                1,
+		SendRefreshZeroOnClose: true,
+	}
+	p := NewProxy(Config{
+		PeerAddr:         "127.0.0.1:56000",
+		UseUDP:           false,
+		AllowUDPFallback: true,
+		NumConns:         1,
+		BrokerLease:      &lease,
+	})
+	defer p.Stop()
+	p.peer = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56000}
+
+	// Simulate prior TCP degradation pushing the pool into UDP fallback mode.
+	p.brokerPool.MarkTCPBlocked()
+
+	conn1, conn2 := connutil.AsyncPacketPipe()
+	defer conn1.Close()
+	defer conn2.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
+	var gave gaveBack
+	creds := &TURNCreds{Username: user, Password: pass, Address: turnAddr, Addresses: []string{turnAddr}}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.runTURN(ctx, turnAddr, creds, conn2, 0, 0, 1, &gave, ready)
+	}()
+
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("runTURN failed instead of recovering to TCP when UDP was blocked: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for TCP recovery after UDP fallback failure")
+	}
+
+	if p.BrokerHealth().UsingUDPFallback {
+		t.Fatalf("expected UsingUDPFallback=false after UDP failed and TCP recovered")
+	}
+	cancel()
+	<-done
+}
+
+func TestBrokerTCPReaderResetHookTriggersUDPFallback(t *testing.T) {
+	lease := BrokerLease{
+		LeaseID:    "lease-tcp-rst-hook",
+		Provider:   "max",
+		Username:   "user-rst",
+		Credential: "cred-rst",
+		Servers:    []string{"198.51.100.1:19302", "198.51.100.2:19302"},
+		Streams:    2,
+	}
+	p := NewProxy(Config{
+		PeerAddr:         "127.0.0.1:56000",
+		UseUDP:           false,
+		AllowUDPFallback: true,
+		NumConns:         2,
+		BrokerLease:      &lease,
+	})
+	defer p.Stop()
+
+	var leg0, leg1 relayLeg
+	leg0.gave.watch(func() {}, 0, false)
+	leg1.gave.watch(func() {}, 1, false)
+	p.attachBrokerReaderEndedHook(&leg0, 0)
+	p.attachBrokerReaderEndedHook(&leg1, 1)
+
+	rstMsg := "Failed to read: read tcp4 26.170.148.115:33758->155.212.193.44:19302: read: connection reset by peer. Exiting loop"
+	leg0.gave.life.onReaderEnded(rstMsg)
+	if p.BrokerHealth().UsingUDPFallback {
+		t.Fatalf("expected 1st TCP reset not to switch to UDP fallback yet")
+	}
+	leg1.gave.life.onReaderEnded(rstMsg)
+	if !p.BrokerHealth().UsingUDPFallback {
+		t.Fatalf("expected 2nd TCP reset within window to switch to UDP fallback")
 	}
 }

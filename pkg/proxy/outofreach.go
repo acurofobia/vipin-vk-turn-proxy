@@ -97,10 +97,11 @@ var mappingAskBudget = 300 * time.Millisecond
 // allocLife is what ONE session knows of its allocation's life at the relay. The
 // zero value knows nothing; a nil *allocLife is no bookkeeping.
 type allocLife struct {
-	mapped atomic.Pointer[net.UDPAddr] // how the relay saw this socket at the Allocate (UDP; nil = not asked, or not answered)
-	gone   atomic.Bool                 // the relay has answered for this socket as for one that has no allocation
-	said   atomic.Bool                 // the mapping has been said: once per session
-	client atomic.Pointer[turn.Client] // whom to ask
+	mapped  atomic.Pointer[net.UDPAddr] // how the relay saw this socket at the Allocate (UDP; nil = not asked, or not answered)
+	gone    atomic.Bool                 // the relay has answered for this socket as for one that has no allocation
+	said    atomic.Bool                 // the mapping has been said: once per session
+	usedTCP atomic.Bool                 // whether the current relay allocation is over TCP
+	client  atomic.Pointer[turn.Client] // whom to ask
 
 	mu     sync.Mutex
 	heard  lifeHeard      // what pion has said of the allocation's life
@@ -454,6 +455,16 @@ func (e *lifeEar) outOfReach(what string) {
 			l.kill()
 		}
 	}()
+}
+
+func (l *allocLife) setUsedTCP(v bool) {
+	if l != nil {
+		l.usedTCP.Store(v)
+	}
+}
+
+func (l *allocLife) isUsedTCP() bool {
+	return l != nil && l.usedTCP.Load()
 }
 
 // askMappingAtAllocate asks the relay how it sees this socket while the
